@@ -1,0 +1,1042 @@
+# William Ikejiri
+# Bioinformatics CS 5393 - Fall 2026
+# Final Project - Bioinformatics Pipeline
+
+# Defining imports
+import argparse
+import math
+import os
+import sys
+from decimal import Decimal, ROUND_DOWN
+
+# Validating CLI arguments
+def parse_arguments():
+    parser = argparse.ArgumentParser(description="CS 5393 Bioinformatics Pipeline")
+    parser.add_argument("-i", "--input", required=True, help="Input FASTA file of DNA sequences")
+    parser.add_argument("-o", "--output", required=True, help="Output path and filename prefix")
+    parser.add_argument("-s", "--inputmatrix", required=True, help="Nucleotide scoring matrix file")
+    args = parser.parse_args()
+
+    # Validate that input FASTA and scoring matrix files exist
+    if not os.path.isfile(args.input):
+        sys.exit(f"Error: Input FASTA file does not exist: {args.input}")
+    if not os.path.isfile(args.inputmatrix):
+        sys.exit(f"Error: Scoring matrix file does not exist: {args.inputmatrix}")
+
+    # Validate that the output destination directory exists
+    out_dir = os.path.dirname(args.output)
+    if out_dir and not os.path.isdir(out_dir):
+        sys.exit(f"Error: Output directory does not exist: {out_dir}")
+    return args
+
+# NEW: Extract clean sequence identifier (no '>', no description, no annotations)
+# Used for .dist.tsv and .tree.nwk
+def get_clean_id(header):
+    return header[1:].strip().split()[0]
+
+# NEW: Truncate a float to exactly 6 digits past the decimal point (no rounding)
+# Using Decimal(str(...)) avoids binary float artifacts
+def format_truncated_six(value):
+    return str(Decimal(str(value)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN))
+
+
+# =============================================================================
+# SHARED I/O FUNCTIONS (REUSED / MODIFIED FROM ASSIGNMENTS #1-#4)
+# =============================================================================
+
+# Extracting data from fasta file with a change to accept filepath arg and skip blank lines
+# Very similar to assignment 4
+def read_fasta_file(filepath):
+    data = []
+    with open(filepath, 'r') as infile:
+        identifier = ""
+        sequence = ""
+        for line in infile:
+            line = line.strip()
+            if not line:
+                continue
+
+            if line.startswith(">") and not identifier:
+                identifier = line
+
+            elif line.startswith(">") and identifier:
+                data.append((identifier, len(sequence), sequence))
+                identifier = line
+                sequence = ""
+
+            elif not line.startswith(">"):
+                sequence += line
+
+        if identifier:
+            data.append((identifier, len(sequence), sequence))
+    return data  # Returns list containing separated sequence details
+
+
+# Same as previous assignments, reading the substitution matrx and adding it to a dictionary
+def read_substitution_matrix_file(filepath):
+    substitution_matrix = {}
+
+    with open(filepath, 'r') as infile:
+        lines = infile.readlines()
+
+    # In case the line is empty
+    lines = [line for line in lines if line.strip()]
+
+    # Read headers
+    headers = lines[0].split()
+
+    for line in lines[1:]:
+        parts = line.split()
+        row_aa = parts[0]  # Getting the row label
+        scores = parts[1:]  # Getting the scores present in the same line
+
+        # Map each score to the corresponding row, column pair
+        for i, score in enumerate(scores):
+            col_aa = headers[i]
+            substitution_matrix[(row_aa, col_aa)] = int(score)  # Assigning the score to the pair
+
+    return substitution_matrix
+
+
+# MODIFIED (from Assignments #1 and #4): Unified FASTA writer supporting Standard, Clustered, and MSA formats
+# Uses strict 80-char slicing from Assignment #4 instead of textwrap.fill (which breaks on '-' gaps)
+def write_fasta_file(filepath, records, include_size=False, score=None):
+    with open(filepath, 'w') as outfile:
+        for record in records:
+            identifier = record[0]
+            sequence = record[2]
+
+            header = identifier
+            if include_size:
+                size = record[3]
+                header += "; size=" + str(size)
+            if score is not None:
+                header += "; score=" + str(score)
+
+            outfile.write(header + "\n")
+            for start in range(0, len(sequence), 80):
+                outfile.write(sequence[start:start + 80] + "\n")
+
+# =============================================================================
+# STAGE 1: FASTA READING AND SORTING (REUSED FROM ASSIGNMENT #1)
+# =============================================================================
+
+# REUSED (from Assignment #1): Stable sort sequences from longest to shortest
+# Python's sort/sorted uses Timsort, which preserves input order on equal lengths
+def sort_sequences(data):
+    return sorted(data, key=lambda x: x[1], reverse=True)
+
+# =============================================================================
+# PAIRWISE ALIGNMENT: NEEDLEMAN-WUNSCH (REUSED / OPTIMIZED FROM ASSIGNMENTS #2 & #4)
+# =============================================================================
+
+# MODIFIED (from Assignment #4): Kept exact score_only path and Diag -> Up -> Left tie-breaking
+# Added exact row-score precomputation (avoids 2-tuple dict hashing inside the O(L^2) loop) and bytearray traceback codes (1=Diagonal, 2=Up, 3=Left) to cut memory and speed up 1500bp alignments
+def needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False):
+
+    # Rows for length of left sequence and cols for length of top sequence
+    rows, cols = len(seq2), len(seq1)
+
+    # Pre-fetching gap scores so we don't have to search through the substitution matrix dictionary
+    left_gap_scores = [substitution_matrix[('-', character)] for character in seq1]
+
+    # Precompute row match arrays for each unique character in seq2 (exact speedup for inner loop)
+    row_scores_by_char = {
+        ch: [substitution_matrix[(ch, c)] for c in seq1]
+        for ch in set(seq2)
+    }
+
+    # Version with no traceback matrix, only score, for optimization of runtime
+    # It uses two 1D arrays to keep track of only the necessary scores to get the final alignment score
+    if score_only:
+        prev_score_row = [0] * (cols + 1)
+        # Initialize the top row
+        for y in range(1, cols + 1):
+            prev_score_row[y] = prev_score_row[y - 1] + left_gap_scores[y - 1]
+
+        for x in range(1, rows + 1):
+            seq2_char = seq2[x - 1]
+            up_gap_score = substitution_matrix[(seq2_char, '-')]
+            match_row = row_scores_by_char[seq2_char]
+
+            # Initialize/overwrite the curr score row where it'll eventually spit out the final score
+            curr_score_row = [0] * (cols + 1)
+            curr_score_row[0] = prev_score_row[0] + up_gap_score
+
+            # Loop through and calculate the scores for the remainder of the row, same as original function
+            for y in range(1, cols + 1):
+                # Getting scores for the 3 directions
+                diagonal_score = prev_score_row[y - 1] + match_row[y - 1]
+                up_score = prev_score_row[y] + up_gap_score
+                left_score = curr_score_row[y - 1] + left_gap_scores[y - 1]
+
+                # Tie breaking logic: Diag -> Up -> Left
+                if diagonal_score >= up_score and diagonal_score >= left_score:
+                    curr_score_row[y] = diagonal_score
+                elif up_score >= left_score:
+                    curr_score_row[y] = up_score
+                else:
+                    curr_score_row[y] = left_score
+
+            # Go down one row
+            prev_score_row = curr_score_row
+
+        # Return final score at the bottom right of what would be the score matrix
+        return "", "", prev_score_row[cols]
+
+    # Full alignment path: Initializing matrices ==========================================================
+    # Traceback codes: 1 = Diagonal, 2 = Up, 3 = Left
+    score_matrix = [[0] * (cols + 1) for _ in range(rows + 1)]
+    traceback_matrix = [bytearray(cols + 1) for _ in range(rows + 1)]
+
+    # Fill out top row and left column as per algorithms' description =====================================
+    # Using gap score in the table
+    for x in range(1, rows + 1):
+        gap_score = substitution_matrix[(seq2[x - 1], '-')]
+        score_matrix[x][0] = score_matrix[x - 1][0] + gap_score
+        traceback_matrix[x][0] = 2  # Up
+
+    for y in range(1, cols + 1):
+        score_matrix[0][y] = score_matrix[0][y - 1] + left_gap_scores[y - 1]
+        traceback_matrix[0][y] = 3  # Left
+
+    # Filling in matrices =================================================================================
+    for x in range(1, rows + 1):
+        # Hoist row character, row gap lookup, match row, and 1D row references outside the inner loop
+        seq2_char = seq2[x - 1]
+        up_gap_score = substitution_matrix[(seq2_char, '-')]
+        match_row = row_scores_by_char[seq2_char]
+        prev_score_row = score_matrix[x - 1]
+        curr_score_row = score_matrix[x]
+        curr_trace_row = traceback_matrix[x]
+
+        for y in range(1, cols + 1):
+            # Calculate the three possible scores and then apply hierarchy logic ========================
+            diagonal_score = prev_score_row[y - 1] + match_row[y - 1]
+            up_score = prev_score_row[y] + up_gap_score
+            left_score = curr_score_row[y - 1] + left_gap_scores[y - 1]
+
+            # Tie breaking rules ==================================
+            # Diag -> Up -> Left
+            if diagonal_score >= up_score and diagonal_score >= left_score:
+                curr_score_row[y] = diagonal_score
+                curr_trace_row[y] = 1  # Diagonal
+            elif up_score >= left_score:
+                curr_score_row[y] = up_score
+                curr_trace_row[y] = 2  # Up
+            else:
+                curr_score_row[y] = left_score
+                curr_trace_row[y] = 3  # Left
+
+    # Getting final alignment score from the bottom of the matrix =========================================
+    score = score_matrix[rows][cols]
+
+    # Doing traceback and constructing sequences ======================================
+    sequence_1_aligned = []
+    sequence_2_aligned = []
+
+    # Starting at the bottom of traceback matrix
+    x, y = rows, cols
+
+    # Loop until we get to position (0,0)
+    while x > 0 or y > 0:
+        direction = traceback_matrix[x][y]
+
+        # Add letter to both if diagonal
+        if direction == 1:
+            sequence_1_aligned.append(seq1[y - 1])
+            sequence_2_aligned.append(seq2[x - 1])
+            x -= 1
+            y -= 1
+
+        # Insert gap in sequence 1 and move up
+        elif direction == 2:
+            sequence_1_aligned.append("-")
+            sequence_2_aligned.append(seq2[x - 1])
+            x -= 1
+
+        # Insert gap in sequence 2 and move left
+        elif direction == 3:
+            # Left means seq1 character aligns with a gap in seq2
+            sequence_1_aligned.append(seq1[y - 1])
+            sequence_2_aligned.append("-")
+            y -= 1
+
+    # Reverse lists and join into final strings
+    sequence_1_aligned = "".join(reversed(sequence_1_aligned))
+    sequence_2_aligned = "".join(reversed(sequence_2_aligned))
+
+    # Return final things
+    return sequence_1_aligned, sequence_2_aligned, score
+
+
+# =============================================================================
+# STAGE 2: OTU CLUSTERING (NEW, USING NEEDLEMAN-WUNSCH FROM ASSIGNMENTS #2 & #4)
+# =============================================================================
+
+# NEW: Check exact unrounded percent identity >= threshold (default 97%)
+# Gaps do not count as matches, but contribute to full alignment length
+# Returns boolean
+def meets_identity_threshold(aligned_1, aligned_2, threshold_percent=97):
+    alignment_length = len(aligned_1)
+    if alignment_length == 0:
+        return False
+    exact_matches = sum(1 for a, b in zip(aligned_1, aligned_2) if a == b and a != '-')
+    # Integer cross-multiplication avoids floating-point rounding inaccuracy
+    return exact_matches * 100 >= threshold_percent * alignment_length
+
+
+# NEW: Greedy 97% OTU clustering in Stage 1 sorted order
+# Returns list of (identifier, length, representative_sequence, size) in OTU creation order
+# 1. Take the first (longest) sequence as the representative of the first OTU.
+# 2. For each subsequent sequence, compare it against each existing OTU representative in the order those OTUs were created.
+# 3. Perform a Needleman–Wunsch global alignment and calculate percent identity as the number of exactly matching aligned nucleotide positions divided by the full aligned length, including columns containing gaps.
+# 4. If identity is at least 97%, assign the sequence to that representative's OTU and stop comparing it with other representatives.
+# 5. If no existing representative satisfies the threshold, create a new OTU using the current sequence as its representative.
+# 6. Count the number of original input records assigned to each OTU, including its representative.
+def cluster_otus(substitution_matrix, sorted_data, identity_threshold=97):
+    if not sorted_data:
+        return []
+
+    # First (longest) sequence becomes representative of the first OTU
+    # Stored temporarily as mutable lists: [identifier, length, sequence, size]
+    first_id, first_len, first_seq = sorted_data[0]
+    otus = [[first_id, first_len, first_seq, 1]]
+
+    # Compare each subsequent sequence against existing OTU representatives in creation order
+    for identifier, seq_len, seq in sorted_data[1:]:
+        assigned = False
+
+        for otu in otus:
+            rep_seq = otu[2]
+            rep_len = otu[1]
+
+            # Exact shortcut 1: identical sequences are guaranteed 100% identity
+            # Commented to ensure correctness is met first
+            # if seq == rep_seq:
+            #     otu[3] += 1
+            #     assigned = True
+            #     break
+
+            # Exact shortcut 2: in any global alignment, matches <= min_len and aligned_len >= max_len
+            # If min_len / max_len < 0.97, reaching 97% identity is mathematically impossible
+            min_len = seq_len if seq_len < rep_len else rep_len
+            max_len = rep_len if seq_len < rep_len else seq_len
+            if min_len * 100 < identity_threshold * max_len:
+                continue
+
+            # Perform Needleman-Wunsch global alignment and check unrounded percent identity
+            aligned_rep, aligned_seq, _ = needleman_wunsch(
+                substitution_matrix, rep_seq, seq, score_only=False
+            )
+            if meets_identity_threshold(aligned_rep, aligned_seq, identity_threshold):
+                otu[3] += 1
+                assigned = True
+                break
+
+        # If no existing representative satisfies the threshold, create a new OTU
+        if not assigned:
+            otus.append([identifier, seq_len, seq, 1])
+
+    # Return immutable 4-tuples preserving OTU creation order
+    return [tuple(otu) for otu in otus]
+
+
+# =============================================================================
+# STAGE 3: CHIMERA DETECTION AND FILTERING (MODIFIED ASSIGNMENT #3 + NEW LOGIC)
+# =============================================================================
+
+# MODIFIED (from Assignment #3): Refactored Smith-Waterman to take (matrix, candidate_seq, parent_seq)
+# Keeps exact Stop -> Diag -> Up -> Left tie-breaking and curr_max >= max_score rule from Assignment #3
+# Returns a candidate-indexed binary match_profile (1 if exact nucleotide match in local alignment, else 0)
+def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq):
+
+    # Rows for length of left sequence (parent) and cols for length of top sequence (candidate)
+    seq1, seq2 = candidate_seq, parent_seq
+    rows, cols = len(seq2), len(seq1)
+
+    # Pre-fetch gap scores and row match scores for exact inner-loop speedup
+    left_gap_scores = [substitution_matrix[('-', character)] for character in seq1]
+    row_scores_by_char = {
+        ch: [substitution_matrix[(ch, c)] for c in seq1]
+        for ch in set(seq2)
+    }
+
+    # Initializing matrices ===============================================================================
+    # Traceback codes: 0 = 'X' (Stop), 1 = Diagonal, 2 = Up, 3 = Left
+    # Top row and left column are already initialized to 0 ('X' / Stop)
+    score_matrix = [[0] * (cols + 1) for _ in range(rows + 1)]
+    traceback_matrix = [bytearray(cols + 1) for _ in range(rows + 1)]
+    max_score = 0
+    max_score_idx = (0, 0)
+
+    # Filling in matrices =================================================================================
+    for x in range(1, rows + 1):
+        seq2_char = seq2[x - 1]
+        up_gap_score = substitution_matrix[(seq2_char, '-')]
+        match_row = row_scores_by_char[seq2_char]
+        prev_score_row = score_matrix[x - 1]
+        curr_score_row = score_matrix[x]
+        curr_trace_row = traceback_matrix[x]
+
+        for y in range(1, cols + 1):
+            # Calculate the three possible scores and declare stop score ========================
+            diagonal_score = prev_score_row[y - 1] + match_row[y - 1]
+            up_score = prev_score_row[y] + up_gap_score
+            left_score = curr_score_row[y - 1] + left_gap_scores[y - 1]
+
+            # Tie breaking rules ==================================
+            # Stop -> Diag -> Up -> Left
+            if 0 >= diagonal_score and 0 >= up_score and 0 >= left_score:
+                curr_max = 0
+                curr_trace_row[y] = 0  # Stop ('X')
+            elif diagonal_score >= up_score and diagonal_score >= left_score:
+                curr_max = diagonal_score
+                curr_trace_row[y] = 1  # Diagonal
+            elif up_score >= left_score:
+                curr_max = up_score
+                curr_trace_row[y] = 2  # Up
+            else:
+                curr_max = left_score
+                curr_trace_row[y] = 3  # Left
+
+            curr_score_row[y] = curr_max
+
+            # Logic to keep track of which cell has the max score ==========================
+            if curr_max >= max_score:
+                max_score_idx = (x, y)
+                max_score = curr_max
+
+    # Doing traceback directly into a candidate-indexed positional match profile ==========
+    # Positions outside the local alignment, mismatches, and candidate insertions stay 0
+    match_profile = [0] * cols
+    x, y = max_score_idx
+
+    # Loop until we hit a Stop ('X' == 0) cell
+    while traceback_matrix[x][y] != 0:
+        direction = traceback_matrix[x][y]
+
+        # Exact match only when diagonal AND nucleotides are identical
+        if direction == 1:
+            if seq1[y - 1] == seq2[x - 1]:
+                match_profile[y - 1] = 1
+            x -= 1
+            y -= 1
+
+        # Up: gap in candidate (seq1), move up along parent (seq2)
+        elif direction == 2:
+            x -= 1
+
+        # Left: candidate insertion relative to parent (does not count as a match)
+        elif direction == 3:
+            y -= 1
+
+    return match_profile
+
+
+# NEW: Evaluate whether a candidate is chimeric using positional match profiles (S1, S2, S3)
+def is_candidate_chimeric(candidate_len, profiles):
+    MIN_SEG_LEN = 50
+    MIN_SEG_IDENTITY = 95       # 95% exact match identity within each segment
+    MIN_IMPROVEMENT_S2_S1 = 6   # S2 - S1 >= 6
+    MIN_IMPROVEMENT_S3_S2 = 6   # S3 - S2 >= 6 (when a valid S2 exists)
+    MIN_IMPROVEMENT_S3_S1 = 12  # S3 - S1 >= 12
+    MIN_INFORMATIVE = 3         # >= 3 informative matches on each side of a parent switch
+
+    num_parents = len(profiles)
+    L = candidate_len
+
+    # Precompute cumulative match prefix sums: pref[p][i] = matches of parent p in [0, i)
+    pref = []
+    for p in range(num_parents):
+        row = [0] * (L + 1)
+        running = 0
+        prof_p = profiles[p]
+        for i in range(L):
+            running += prof_p[i]
+            row[i + 1] = running
+        pref.append(row)
+
+    # 1. Single-Parent Score (S1): maximum total matching positions across any single eligible parent
+    s1 = max(pref[p][L] for p in range(num_parents))
+
+    if num_parents < 2 or L < 2 * MIN_SEG_LEN:
+        return False
+
+    # Precompute pairwise informative-match prefix sums:
+    # info[p][q][i] = count of positions in [0, i) where candidate matches p (1) and differs from q (0)
+    info = [[None] * num_parents for _ in range(num_parents)]
+    for p in range(num_parents):
+        prof_p = profiles[p]
+        for q in range(num_parents):
+            if p == q:
+                continue
+            prof_q = profiles[q]
+            row = [0] * (L + 1)
+            running = 0
+            for i in range(L):
+                if prof_p[i] == 1 and prof_q[i] == 0:
+                    running += 1
+                row[i + 1] = running
+            info[p][q] = row
+
+    # 2. Two-Parent Score (S2): best valid 2-segment split with distinct parents (p1 != p2)
+    best_s2 = None
+    for p1 in range(num_parents):
+        pref1 = pref[p1]
+        for p2 in range(num_parents):
+            if p1 == p2:
+                continue
+            pref2 = pref[p2]
+            total2 = pref2[L]
+            info12 = info[p1][p2]
+            info21 = info[p2][p1]
+            total_info21 = info21[L]
+
+            # Quick O(1) prune: check if enough informative matches exist across the whole candidate
+            if info12[L - MIN_SEG_LEN] < MIN_INFORMATIVE:
+                continue
+            if (total_info21 - info21[MIN_SEG_LEN]) < MIN_INFORMATIVE:
+                continue
+
+            for k in range(MIN_SEG_LEN, L - MIN_SEG_LEN + 1):
+                m1 = pref1[k]
+                if m1 * 100 < MIN_SEG_IDENTITY * k:
+                    continue
+                m2 = total2 - pref2[k]
+                if m2 * 100 < MIN_SEG_IDENTITY * (L - k):
+                    continue
+                if info12[k] < MIN_INFORMATIVE:
+                    continue
+                if (total_info21 - info21[k]) < MIN_INFORMATIVE:
+                    continue
+
+                score2 = m1 + m2
+                if best_s2 is None or score2 > best_s2:
+                    best_s2 = score2
+
+    # Check two-parent classification rule: valid S2 exceeds S1 by >= 6
+    if best_s2 is not None and (best_s2 - s1) >= MIN_IMPROVEMENT_S2_S1:
+        return True
+
+    # 3. Three-Parent Score (S3): best valid 3-segment split with 3 strictly distinct parents
+    # Always evaluated even when no qualifying S2 is found
+    best_s3 = None
+    if num_parents >= 3 and L >= 3 * MIN_SEG_LEN:
+        # Pre-filter valid prefix endpoints k1 and suffix startpoints k2 meeting >= 95% identity
+        valid_k1 = [
+            [k1 for k1 in range(MIN_SEG_LEN, L - 2 * MIN_SEG_LEN + 1)
+             if pref[p][k1] * 100 >= MIN_SEG_IDENTITY * k1]
+            for p in range(num_parents)
+        ]
+        valid_k2 = [
+            [k2 for k2 in range(2 * MIN_SEG_LEN, L - MIN_SEG_LEN + 1)
+             if (pref[p][L] - pref[p][k2]) * 100 >= MIN_SEG_IDENTITY * (L - k2)]
+            for p in range(num_parents)
+        ]
+
+        for p1 in range(num_parents):
+            if not valid_k1[p1]:
+                continue
+            pref1 = pref[p1]
+
+            for p2 in range(num_parents):
+                if p2 == p1:
+                    continue
+                info12 = info[p1][p2]
+                # Keep only k1 values where left segment [0, k1) has >= 3 informative matches over p2
+                k1_list = [k1 for k1 in valid_k1[p1] if info12[k1] >= MIN_INFORMATIVE]
+                if not k1_list:
+                    continue
+
+                min_k1 = k1_list[0]
+                pref2 = pref[p2]
+                info21 = info[p2][p1]
+
+                for p3 in range(num_parents):
+                    # Enforce three strictly distinct parents (p1 != p2 != p3 != p1)
+                    if p3 == p1 or p3 == p2 or not valid_k2[p3]:
+                        continue
+
+                    info32 = info[p3][p2]
+                    total_info32 = info32[L]
+                    # Keep only k2 values where right segment [k2, L) has >= 3 informative matches over p2
+                    k2_list = [
+                        k2 for k2 in valid_k2[p3]
+                        if k2 >= min_k1 + MIN_SEG_LEN and (total_info32 - info32[k2]) >= MIN_INFORMATIVE
+                    ]
+                    if not k2_list:
+                        continue
+
+                    max_k2 = k2_list[-1]
+                    info23 = info[p2][p3]
+
+                    # Quick O(1) prune: can p2 possibly support both transitions anywhere in [min_k1, max_k2]?
+                    if (info21[max_k2] - info21[min_k1]) < MIN_INFORMATIVE:
+                        continue
+                    if (info23[max_k2] - info23[min_k1]) < MIN_INFORMATIVE:
+                        continue
+
+                    pref3 = pref[p3]
+                    total3 = pref3[L]
+                    start_idx = 0
+                    num_k2 = len(k2_list)
+
+                    for k1 in k1_list:
+                        min_needed_k2 = k1 + MIN_SEG_LEN
+                        while start_idx < num_k2 and k2_list[start_idx] < min_needed_k2:
+                            start_idx += 1
+                        if start_idx >= num_k2:
+                            break
+
+                        i21_at_k1 = info21[k1]
+                        i23_at_k1 = info23[k1]
+                        # Since info prefix sums are non-decreasing, if even max_k2 fails, larger k1 will too
+                        if (info21[max_k2] - i21_at_k1) < MIN_INFORMATIVE:
+                            break
+                        if (info23[max_k2] - i23_at_k1) < MIN_INFORMATIVE:
+                            break
+
+                        m1 = pref1[k1]
+                        p2_at_k1 = pref2[k1]
+
+                        for idx in range(start_idx, num_k2):
+                            k2 = k2_list[idx]
+                            m2 = pref2[k2] - p2_at_k1
+                            if m2 * 100 < MIN_SEG_IDENTITY * (k2 - k1):
+                                continue
+                            if (info21[k2] - i21_at_k1) < MIN_INFORMATIVE:
+                                continue
+                            if (info23[k2] - i23_at_k1) < MIN_INFORMATIVE:
+                                continue
+
+                            score3 = m1 + m2 + (total3 - pref3[k2])
+                            if best_s3 is None or score3 > best_s3:
+                                best_s3 = score3
+
+    # Check three-parent classification rule:
+    # Valid S3 exceeds S1 by >= 12 AND (when a valid S2 exists) exceeds S2 by >= 6
+    if best_s3 is not None and (best_s3 - s1) >= MIN_IMPROVEMENT_S3_S1:
+        if best_s2 is None or (best_s3 - best_s2) >= MIN_IMPROVEMENT_S3_S2:
+            return True
+
+    return False
+
+
+# NEW: Stage 3 driver — evaluates OTUs in descending abundance order, outputs in creation order
+def detect_chimeras(substitution_matrix, clustered_data):
+    # Track original OTU creation index so output files preserve .clustered.fna order
+    indexed_otus = list(enumerate(clustered_data))
+
+    # Evaluate in descending order of OTU abundance; ties preserve OTU creation order
+    eval_order = sorted(indexed_otus, key=lambda item: (-item[1][3], item[0]))
+
+    retained_nonchimeric = []  # List of (creation_idx, record)
+    chimeric_records = []      # List of (creation_idx, record)
+
+    for creation_idx, record in eval_order:
+        cand_len = record[1]
+        cand_seq = record[2]
+        cand_size = record[3]
+
+        # Eligible parents: already retained nonchimeric AND abundance >= 2 * candidate abundance
+        eligible_parents = [
+            parent_rec for _, parent_rec in retained_nonchimeric
+            if parent_rec[3] >= 2 * cand_size
+        ]
+
+        if not eligible_parents:
+            retained_nonchimeric.append((creation_idx, record))
+            continue
+
+        # Compute positional match profiles against each eligible parent using Smith-Waterman
+        profiles = [
+            smith_waterman_match_profile(substitution_matrix, cand_seq, parent_rec[2])
+            for parent_rec in eligible_parents
+        ]
+
+        if is_candidate_chimeric(cand_len, profiles):
+            chimeric_records.append((creation_idx, record))
+        else:
+            retained_nonchimeric.append((creation_idx, record))
+
+    # Restore relative order from <prefix>.clustered.fna
+    chimeric_records.sort(key=lambda item: item[0])
+    retained_nonchimeric.sort(key=lambda item: item[0])
+
+    return (
+        [rec for _, rec in chimeric_records],
+        [rec for _, rec in retained_nonchimeric],
+    )
+
+
+# =============================================================================
+# STAGE 4: DISTANCE MATRIX & WEIGHTED FITCH-MARGOLIASH TREE (MODIFIED ASSIGNMENT #4)
+# =============================================================================
+
+# REUSED (from Assignment #4): Calculate pairwise distance table and normalize scores
+def calculate_distances(substitution_matrix, data, k=10.0):
+    n = len(data)
+    distances = {}
+
+    # Extract the lowest and highest possible scores for standard symbols ignoring gaps
+    base_scores = [v for key, v in substitution_matrix.items() if '-' not in key and 'X' not in key]
+    min_score_val = min(base_scores)
+    max_score_val = max(base_scores)
+
+    # Diagonal is 0.0
+    for i in range(n):
+        distances[(i, i)] = 0.0
+
+    # Goes through all possible sequence combinations and does all v all global alignment
+    for i in range(n):
+        for j in range(i + 1, n):
+            seq1 = data[i][2]
+            seq2 = data[j][2]
+
+            # Get score from alignment
+            _, _, score = needleman_wunsch(substitution_matrix, seq1, seq2, score_only=True)
+
+            # Normalization using the length of the longest sequence in the pair
+            L = max(len(seq1), len(seq2))
+            s_max = max_score_val * L
+            s_min = min_score_val * L
+
+            # Getting distance scores
+            s_n = (score - s_min) / (s_max - s_min)
+            # Guard against domain error if score <= s_min
+            if s_n <= 0.0:
+                s_n = 1e-12
+            d = -k * math.log(s_n)
+            if d == 0.0:
+                d = 0.0  # Avoid '-0.0'
+
+            distances[(i, j)] = d
+            distances[(j, i)] = d
+
+    # Return normalized distances
+    return distances
+
+
+# NEW: Write <prefix>.dist.tsv using clean sequence IDs and distances truncated to 6 decimals
+def write_distance_matrix(filepath, data, distances):
+    seq_ids = [get_clean_id(rec[0]) for rec in data]
+    n = len(seq_ids)
+
+    with open(filepath, 'w') as outfile:
+        outfile.write("ID\t" + "\t".join(seq_ids) + "\n")
+        for i in range(n):
+            row_vals = [format_truncated_six(distances[(i, j)]) for j in range(n)]
+            outfile.write(seq_ids[i] + "\t" + "\t".join(row_vals) + "\n")
+
+
+# NEW: Lightweight tree node for Fitch-Margoliash weighted Newick serialization
+class TreeNode:
+    def __init__(self, label=None, children=None):
+        self.label = label            # Sequence ID string for leaves; None for internal nodes
+        self.children = children or []  # List of (TreeNode, branch_length) tuples
+
+
+# NEW: Recursive Newick serializer
+def serialize_newick(node):
+    if not node.children:
+        return node.label
+    parts = []
+    for child, length in node.children:
+        parts.append(f"{serialize_newick(child)}:{length:.6f}")
+    return "(" + ",".join(parts) + ")"
+
+
+# NEW: Write <prefix>.tree.nwk
+def write_newick_tree(filepath, root):
+    with open(filepath, 'w') as outfile:
+        if root is not None:
+            outfile.write(serialize_newick(root) + ";\n")
+
+
+# MODIFIED (from Assignment #4): Builds BOTH Feng-Doolittle merge_order AND weighted FM tree
+# Copies `distances` so the original pairwise matrix stays intact; keeps exact Assignment #4 tie-breaking
+def build_guide_tree(distances, data):
+    num_seqs = len(data)
+    seq_ids = [get_clean_id(rec[0]) for rec in data]
+
+    if num_seqs == 0:
+        return [], None
+    if num_seqs == 1:
+        return [], TreeNode(label=seq_ids[0])
+
+    # Work on a copy so Stage 4's original pairwise distance matrix is not mutated
+    dist = dict(distances)
+
+    # Storing the sequences in clusters to loop through and guide the merge order for performing alignment again
+    # Dictionary index of clusters will serve to reference the different sequences in order
+    clusters = {i: [i] for i in range(num_seqs)}
+    nodes = {i: TreeNode(label=seq_ids[i]) for i in range(num_seqs)}
+    heights = {i: 0.0 for i in range(num_seqs)}  # Average distance from internal node to its leaves
+
+    remaining_sequences = list(range(num_seqs))
+    merge_order = []
+    next_cluster_id = num_seqs
+
+    # Base case for exactly 2 sequences
+    if num_seqs == 2:
+        d_01 = dist[(0, 1)]
+        merge_order.append((0, 1))
+        root = TreeNode(children=[(nodes[0], d_01 / 2.0), (nodes[1], d_01 / 2.0)])
+        return merge_order, root
+
+    # Helper to select the closest pair with Assignment #4's exact appearance-order tie-breaking
+    def find_closest_pair(active_ids):
+        min_dist = float('inf')
+        best_pair = None
+
+        for i in range(len(active_ids)):
+            for j in range(i + 1, len(active_ids)):
+                p1, p2 = active_ids[i], active_ids[j]
+                d = dist[(p1, p2)]
+
+                if d < min_dist:
+                    min_dist = d
+                    best_pair = (p1, p2)
+
+                # Tie breaking in case we have matching minimum distances to obey the order in which they appear
+                elif d == min_dist:
+                    current_sequence_index = tuple(sorted([clusters[p1][0], clusters[p2][0]]))
+                    best_sequence_index = tuple(sorted([clusters[best_pair[0]][0], clusters[best_pair[1]][0]]))
+
+                    if current_sequence_index < best_sequence_index:
+                        best_pair = (p1, p2)
+
+        p1, p2 = best_pair
+        # Maintain order so the earlier sequence is always processed first
+        if clusters[p2][0] < clusters[p1][0]:
+            p1, p2 = p2, p1
+        return p1, p2
+
+    # Iteratively merge closest pairs while more than 3 active clusters remain
+    while len(remaining_sequences) > 3:
+        pair1, pair2 = find_closest_pair(remaining_sequences)
+        others = [r for r in remaining_sequences if r != pair1 and r != pair2]
+
+        # Fitch-Margoliash 3-group equations using remaining clusters as composite outgroup C
+        d_ab = dist[(pair1, pair2)]
+        d_ac = sum(dist[(pair1, r)] for r in others) / len(others)
+        d_bc = sum(dist[(pair2, r)] for r in others) / len(others)
+
+        a = (d_ab + d_ac - d_bc) / 2.0
+        b = (d_ab + d_bc - d_ac) / 2.0
+
+        # Subtract existing subtree heights to get the direct edge length from the new internal node
+        # Clamp tiny negative values (possible on non-additive real data) to 0.0
+        branch_1 = max(0.0, a - heights[pair1])
+        branch_2 = max(0.0, b - heights[pair2])
+
+        # Appends the current best pair to align to the final merge order to be used in Feng-Doolittle
+        merge_order.append((pair1, pair2))
+
+        # Assign a new id to the merged cluster
+        new_id = next_cluster_id
+        next_cluster_id += 1
+        clusters[new_id] = sorted(clusters[pair1] + clusters[pair2])
+        nodes[new_id] = TreeNode(children=[(nodes[pair1], branch_1), (nodes[pair2], branch_2)])
+        # Under Assignment #4's (d1 + d2) / 2 update, new node's average tip height is (a + b) / 2 = d_ab / 2
+        heights[new_id] = d_ab / 2.0
+
+        # Fitch-Margoliash to average the distances to create the new cluster distances
+        for r in others:
+            new_d = (dist[(pair1, r)] + dist[(pair2, r)]) / 2.0
+            dist[(new_id, r)] = new_d
+            dist[(r, new_id)] = new_d
+
+        remaining_sequences.remove(pair1)
+        remaining_sequences.remove(pair2)
+        remaining_sequences.append(new_id)
+
+    # Final 3-cluster step: resolve the last 3 remaining clusters with exact 3-group FM equations
+    pair1, pair2 = find_closest_pair(remaining_sequences)
+    third = [r for r in remaining_sequences if r != pair1 and r != pair2][0]
+
+    # Record final two merges in merge_order for Stage 5 Feng-Doolittle progressive alignment
+    merge_order.append((pair1, pair2))
+    new_id = next_cluster_id
+    clusters[new_id] = sorted(clusters[pair1] + clusters[pair2])
+    if clusters[third][0] < clusters[new_id][0]:
+        merge_order.append((third, new_id))
+    else:
+        merge_order.append((new_id, third))
+
+    # Solve 3-group Fitch-Margoliash branch lengths for the unrooted trifurcation
+    d_12 = dist[(pair1, pair2)]
+    d_13 = dist[(pair1, third)]
+    d_23 = dist[(pair2, third)]
+
+    a = (d_12 + d_13 - d_23) / 2.0
+    b = (d_12 + d_23 - d_13) / 2.0
+    c = (d_13 + d_23 - d_12) / 2.0
+
+    branch_1 = max(0.0, a - heights[pair1])
+    branch_2 = max(0.0, b - heights[pair2])
+    branch_3 = max(0.0, c - heights[third])
+
+    root = TreeNode(
+        children=[
+            (nodes[pair1], branch_1),
+            (nodes[pair2], branch_2),
+            (nodes[third], branch_3),
+        ]
+    )
+
+    return merge_order, root
+
+
+# =============================================================================
+# STAGE 5: FENG-DOOLITTLE MULTIPLE SEQUENCE ALIGNMENT (REUSED FROM ASSIGNMENT #4)
+# =============================================================================
+
+# REUSED (from Assignment #4): Helper function to propagate the dash to the other sequences
+def propagate_gaps(original_seq, aligned_reference):
+    seq_iteration = iter(original_seq)
+    # Inserts "-" if the reference has a gap, otherwise pulls the next character from the original sequence
+    return "".join('-' if char == '-' else next(seq_iteration) for char in aligned_reference)
+
+
+# REUSED (from Assignment #4): Do progressive alignment and perform Feng-Doolittle according to guide tree
+def progressive_alignment(substitution_matrix, data, merge_order):
+    if not data:
+        return {}
+
+    # Initialize each sequence as its own isolated MSA
+    alignments = {i: {i: data[i][2]} for i in range(len(data))}
+
+    # Reference sequences using their list order
+    for sequence_idx_1, sequence_idx_2 in merge_order:
+        msa1 = alignments[sequence_idx_1]
+        msa2 = alignments[sequence_idx_2]
+
+        # Replace "-" with "X" temporarily for matrix scoring
+        temp_msa1 = {k: v.replace('-', 'X') for k, v in msa1.items()}
+        temp_msa2 = {k: v.replace('-', 'X') for k, v in msa2.items()}
+
+        max_score = -float('inf')
+        winning_pair = None
+        best_sequence_index = None
+
+        # Keeping sorted keys outside the loops to make it faster
+        sorted_keys1 = sorted(temp_msa1.keys())
+        sorted_keys2 = sorted(temp_msa2.keys())
+
+        # In case there's only one sequence in each msa we skip the scoring for efficiency
+        if len(sorted_keys1) == 1 and len(sorted_keys2) == 1:
+            winning_pair = (sorted_keys1[0], sorted_keys2[0])
+
+        else:
+            # Compare every sequence in msa1 against every sequence in msa2
+            # Only get the scores from needleman_wunsch to decide which sequence is the best
+            for k1 in sorted_keys1:
+                for k2 in sorted_keys2:
+                    if k1 < k2:
+                        _, _, score = needleman_wunsch(
+                            substitution_matrix, temp_msa1[k1], temp_msa2[k2], score_only=True
+                        )
+                    else:
+                        _, _, score = needleman_wunsch(
+                            substitution_matrix, temp_msa2[k2], temp_msa1[k1], score_only=True
+                        )
+
+                    current_sequence_index = tuple(sorted([k1, k2]))
+
+                    # Decide the max score and best sequence amongst the different MSAs
+                    if score > max_score or (score == max_score and current_sequence_index < best_sequence_index):
+                        max_score = score
+                        best_sequence_index = current_sequence_index
+                        winning_pair = (k1, k2)
+
+        # Getting full alignment from Needleman-Wunsch based on the winning pair with traceback
+        win_k1, win_k2 = winning_pair
+        if win_k1 < win_k2:
+            best_align1, best_align2, _ = needleman_wunsch(
+                substitution_matrix, temp_msa1[win_k1], temp_msa2[win_k2], score_only=False
+            )
+        else:
+            best_align2, best_align1, _ = needleman_wunsch(
+                substitution_matrix, temp_msa2[win_k2], temp_msa1[win_k1], score_only=False
+            )
+
+        # Propagate the gaps from the winning pair to all sequences in both msas using the helper function
+        new_msa1 = {k: propagate_gaps(seq, best_align1) for k, seq in msa1.items()}
+        new_msa2 = {k: propagate_gaps(seq, best_align2) for k, seq in msa2.items()}
+
+        # Combine the synchronized alignments into a new unified cluster
+        new_id = max(alignments.keys()) + 1
+        alignments[new_id] = {**new_msa1, **new_msa2}
+
+    final_cluster_id = max(alignments.keys())
+    return alignments[final_cluster_id]
+
+
+# REUSED (from Assignment #4): Sum of pairs calculation
+def calculate_sum_of_pairs(substitution_matrix, final_msa):
+    if len(final_msa) < 2:
+        return 0
+
+    score = 0
+    sequences = [final_msa[k] for k in sorted(final_msa.keys())]
+    num_seqs = len(sequences)
+    length = len(sequences[0])
+
+    # Calculate substitution scores for every unique pair of sequences across all columns
+    for col in range(length):
+        for i in range(num_seqs):
+            char1 = sequences[i][col]
+            for j in range(i + 1, num_seqs):
+                char2 = sequences[j][col]
+                score += substitution_matrix[(char1, char2)]
+
+    return score
+
+
+# =============================================================================
+# PIPELINE ORCHESTRATION
+# =============================================================================
+
+def main():
+    # Validate CLI arguments and read inputs
+    args = parse_arguments()
+    prefix = args.output
+    substitution_matrix = read_substitution_matrix_file(args.inputmatrix)
+    raw_data = read_fasta_file(args.input)
+
+    # Stage 1: FASTA Reading and Sorting -> <prefix>.sorted.fna
+    sorted_data = sort_sequences(raw_data)
+    write_fasta_file(prefix + ".sorted.fna", sorted_data, include_size=False)
+
+    # Stage 2: 97% OTU Clustering -> <prefix>.clustered.fna
+    clustered_data = cluster_otus(substitution_matrix, sorted_data, identity_threshold=97)
+    write_fasta_file(prefix + ".clustered.fna", clustered_data, include_size=True)
+
+    # Stage 3: Chimera Detection and Filtering -> <prefix>.chimeric.fna & <prefix>.nonchimeric.fna
+    chimeric_data, nonchimeric_data = detect_chimeras(substitution_matrix, clustered_data)
+    write_fasta_file(prefix + ".chimeric.fna", chimeric_data, include_size=True)
+    write_fasta_file(prefix + ".nonchimeric.fna", nonchimeric_data, include_size=True)
+
+    # Stage 4: Pairwise Distance Matrix & Weighted Fitch-Margoliash Tree -> .dist.tsv & .tree.nwk
+    distances = calculate_distances(substitution_matrix, nonchimeric_data, k=10.0)
+    write_distance_matrix(prefix + ".dist.tsv", nonchimeric_data, distances)
+
+    merge_order, tree_root = build_guide_tree(distances, nonchimeric_data)
+    write_newick_tree(prefix + ".tree.nwk", tree_root)
+
+    # Stage 5: Feng-Doolittle Multiple Sequence Alignment -> <prefix>.msa.fna
+    final_msa = progressive_alignment(substitution_matrix, nonchimeric_data, merge_order)
+    final_score = calculate_sum_of_pairs(substitution_matrix, final_msa)
+
+    # Rebuild 4-tuples with aligned sequences so original headers and ; size=N are preserved
+    msa_records = [
+        (nonchimeric_data[i][0], len(final_msa[i]), final_msa[i], nonchimeric_data[i][3])
+        for i in sorted(final_msa.keys())
+    ]
+    write_fasta_file(prefix + ".msa.fna", msa_records, include_size=True, score=final_score)
+
+
+if __name__ == "__main__":
+    main()
