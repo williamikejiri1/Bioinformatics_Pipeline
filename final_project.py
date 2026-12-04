@@ -354,13 +354,6 @@ def cluster_otus(substitution_matrix, sorted_data, identity_threshold=97):
 # STAGE 3: CHIMERA DETECTION AND FILTERING (MODIFIED ASSIGNMENT #3 + NEW LOGIC)
 # =============================================================================
 
-# Main instructions:
-# PCR amplification can produce chimeric sequences assembled from portions of two or more original DNA sequences.
-# The goal of this stage is to identify likely chimeric OTU representatives and remove them before phylogenetic analysis.
-
-# Use the OTU representatives and abundances from Stage 2: OTU Clustering, together with your Smith–Waterman implementation from Assignment #3.
-# You are required to determine only whether a representative is chimeric or nonchimeric.
-
 # MODIFIED (from Assignment #3): Refactored Smith-Waterman to take (matrix, candidate_seq, parent_seq)
 # Keeps exact Stop -> Diag -> Up -> Left tie-breaking and curr_max >= max_score rule from Assignment #3
 # Returns a candidate-indexed binary match_profile (1 if exact nucleotide match in local alignment, else 0)
@@ -422,17 +415,23 @@ def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq)
                 max_score_idx = (x, y)
                 max_score = curr_max
 
+    # This new section is needed since we now need to keep track of the places in the candidate sequence
+    # where the alignment started and ended.
+    # Seq 1 is the candidate and Seq 2 is the parent
+    # Using an array of 0s and 1s to check the positions of the sequences in which they match according to the criteria
     # Doing traceback directly into a candidate-indexed positional match profile ==========
-    # Positions outside the local alignment, mismatches, and candidate insertions stay 0
+    # Initializing the array
     match_profile = [0] * cols
     x, y = max_score_idx
 
     # Loop until we hit a Stop ('X' == 0) cell
+    # Checking when the local alignment begins through the traceback matrix
     while traceback_matrix[x][y] != 0:
         direction = traceback_matrix[x][y]
 
         # Exact match only when diagonal AND nucleotides are identical
         if direction == 1:
+            # If they match, set that position to 1
             if seq1[y - 1] == seq2[x - 1]:
                 match_profile[y - 1] = 1
             x -= 1
@@ -450,7 +449,9 @@ def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq)
 
 
 # NEW: Evaluate whether a candidate is chimeric using positional match profiles (S1, S2, S3)
+# This follows the table in the PDF containing the different criteria for classifying it as chimeric
 def is_candidate_chimeric(candidate_len, profiles):
+    # Initializing the different requirements for a chimeric candidate
     MIN_SEG_LEN = 50
     MIN_SEG_IDENTITY = 95       # 95% exact match identity within each segment
     MIN_IMPROVEMENT_S2_S1 = 6   # S2 - S1 >= 6
@@ -458,198 +459,215 @@ def is_candidate_chimeric(candidate_len, profiles):
     MIN_IMPROVEMENT_S3_S1 = 12  # S3 - S1 >= 12
     MIN_INFORMATIVE = 3         # >= 3 informative matches on each side of a parent switch
 
+    # Profiles are all the 0s and 1s representing the matches between a parent and candidates
     num_parents = len(profiles)
-    L = candidate_len
+    length_of_candidate = candidate_len
 
-    # Precompute cumulative match prefix sums: pref[p][i] = matches of parent p in [0, i)
-    pref = []
-    for p in range(num_parents):
-        row = [0] * (L + 1)
+    # Precompute cumulative match prefix sums: prefix_sums[p][i] = matches of parent p in [0, i)
+    prefix_sums = []
+    for parent in range(num_parents):
+        counts = [0] * (length_of_candidate + 1)
         running = 0
-        prof_p = profiles[p]
-        for i in range(L):
-            running += prof_p[i]
-            row[i + 1] = running
-        pref.append(row)
+        parent_profile = profiles[parent]
+        for i in range(length_of_candidate):
+            running += parent_profile[i]
+            counts[i + 1] = running
+        prefix_sums.append(counts)
 
     # 1. Single-Parent Score (S1): maximum total matching positions across any single eligible parent
-    s1 = max(pref[p][L] for p in range(num_parents))
+    best_single_score = max(prefix_sums[p][length_of_candidate] for p in range(num_parents))
 
-    if num_parents < 2 or L < 2 * MIN_SEG_LEN:
+    # Classifying the candidate as nonchimeric if there are fewer than 2 parents or it is shorter than
+    # 100 nucleotides (two segments of at least 50), since no multi-parent explanation is possible
+    if num_parents < 2 or length_of_candidate < 2 * MIN_SEG_LEN:
         return False
 
     # Precompute pairwise informative-match prefix sums:
-    # info[p][q][i] = count of positions in [0, i) where candidate matches p (1) and differs from q (0)
-    info = [[None] * num_parents for _ in range(num_parents)]
-    for p in range(num_parents):
-        prof_p = profiles[p]
-        for q in range(num_parents):
-            if p == q:
+    # informative_match_prefix[p][q][i] = count of positions in [0, i) where candidate matches p (1) and differs from q (0)
+    informative_match_prefix = [[None] * num_parents for _ in range(num_parents)]
+    for parent in range(num_parents):
+        parent_profile = profiles[parent]
+        for other in range(num_parents):
+            if parent == other:
                 continue
-            prof_q = profiles[q]
-            row = [0] * (L + 1)
+            other_profile = profiles[other]
+            row = [0] * (length_of_candidate + 1)
             running = 0
-            for i in range(L):
-                if prof_p[i] == 1 and prof_q[i] == 0:
+            for i in range(length_of_candidate):
+                if parent_profile[i] == 1 and other_profile[i] == 0:
                     running += 1
                 row[i + 1] = running
-            info[p][q] = row
+            informative_match_prefix[parent][other] = row
 
-    # 2. Two-Parent Score (S2): best valid 2-segment split with distinct parents (p1 != p2)
-    best_s2 = None
-    for p1 in range(num_parents):
-        pref1 = pref[p1]
-        for p2 in range(num_parents):
-            if p1 == p2:
+    # 2. Two-Parent Score (S2): best valid 2-segment split with distinct parents (left_parent != right_parent)
+    # Needs to find a breakpoint split_k where the segments are [0, split_k) for the left parent
+    # and [split_k, length_of_candidate) for the right parent, each at least 50 nucleotides long.
+    # Also needs to check if split_k is valid against the other constraints
+    # best_two_parent_score refers to S2
+    best_two_parent_score = None
+    for left_parent in range(num_parents):
+        prefix_left_matches = prefix_sums[left_parent]
+        for right_parent in range(num_parents):
+            if left_parent == right_parent:
                 continue
-            pref2 = pref[p2]
-            total2 = pref2[L]
-            info12 = info[p1][p2]
-            info21 = info[p2][p1]
-            total_info21 = info21[L]
+            prefix_right_matches = prefix_sums[right_parent] # The count of the right parent's matches in positions [0, i)
+            right_total = prefix_right_matches[length_of_candidate] # Total matches of the right parent over the whole candidate
+            left_over_right_info = informative_match_prefix[left_parent][right_parent] # The count of positions where the left parent matches and the right parent doesn't
+            right_over_left_info = informative_match_prefix[right_parent][left_parent] # The count of positions where the right parent matches and the left parent doesn't
+            total_right_over_left_info = right_over_left_info[length_of_candidate] # The right_over_left_info positions over the entire candidate
 
             # Quick O(1) prune: check if enough informative matches exist across the whole candidate
-            if info12[L - MIN_SEG_LEN] < MIN_INFORMATIVE:
+            if left_over_right_info[length_of_candidate - MIN_SEG_LEN] < MIN_INFORMATIVE:
                 continue
-            if (total_info21 - info21[MIN_SEG_LEN]) < MIN_INFORMATIVE:
+            if (total_right_over_left_info - right_over_left_info[MIN_SEG_LEN]) < MIN_INFORMATIVE:
                 continue
 
-            for k in range(MIN_SEG_LEN, L - MIN_SEG_LEN + 1):
-                m1 = pref1[k]
-                if m1 * 100 < MIN_SEG_IDENTITY * k:
+            # Checking split_k from 50 to (length_of_candidate - 50) so both segments are at least 50 nucleotides
+            for split_k in range(MIN_SEG_LEN, length_of_candidate - MIN_SEG_LEN + 1):
+                left_match = prefix_left_matches[split_k]
+                if left_match * 100 < MIN_SEG_IDENTITY * split_k:
                     continue
-                m2 = total2 - pref2[k]
-                if m2 * 100 < MIN_SEG_IDENTITY * (L - k):
+                right_match = right_total - prefix_right_matches[split_k]
+                if right_match * 100 < MIN_SEG_IDENTITY * (length_of_candidate - split_k):
                     continue
-                if info12[k] < MIN_INFORMATIVE:
+                if left_over_right_info[split_k] < MIN_INFORMATIVE:
                     continue
-                if (total_info21 - info21[k]) < MIN_INFORMATIVE:
+                if (total_right_over_left_info - right_over_left_info[split_k]) < MIN_INFORMATIVE:
                     continue
 
-                score2 = m1 + m2
-                if best_s2 is None or score2 > best_s2:
-                    best_s2 = score2
+                split_2_score = left_match + right_match
+                if best_two_parent_score is None or split_2_score > best_two_parent_score:
+                    best_two_parent_score = split_2_score
 
     # Check two-parent classification rule: valid S2 exceeds S1 by >= 6
-    if best_s2 is not None and (best_s2 - s1) >= MIN_IMPROVEMENT_S2_S1:
+    if best_two_parent_score is not None and (best_two_parent_score - best_single_score) >= MIN_IMPROVEMENT_S2_S1:
         return True
 
     # 3. Three-Parent Score (S3): best valid 3-segment split with 3 strictly distinct parents
     # Always evaluated even when no qualifying S2 is found
-    best_s3 = None
-    if num_parents >= 3 and L >= 3 * MIN_SEG_LEN:
-        # Pre-filter valid prefix endpoints k1 and suffix startpoints k2 meeting >= 95% identity
-        valid_k1 = [
-            [k1 for k1 in range(MIN_SEG_LEN, L - 2 * MIN_SEG_LEN + 1)
-             if pref[p][k1] * 100 >= MIN_SEG_IDENTITY * k1]
+    # Needs to take into account three distinct parents now
+    # Segments are [0, first_split_k) for the left parent, [first_split_k, second_split_k) for the middle
+    # parent and [second_split_k, length_of_candidate) for the right parent
+    # best_three_parent_score refers to S3
+    best_three_parent_score = None
+    if num_parents >= 3 and length_of_candidate >= 3 * MIN_SEG_LEN:
+        # Pre-filter valid first splits (left segment) and second splits (right segment) meeting >= 95% identity
+        valid_first_splits = [
+            [first_split_k for first_split_k in range(MIN_SEG_LEN, length_of_candidate - 2 * MIN_SEG_LEN + 1)
+             if prefix_sums[p][first_split_k] * 100 >= MIN_SEG_IDENTITY * first_split_k]
             for p in range(num_parents)
         ]
-        valid_k2 = [
-            [k2 for k2 in range(2 * MIN_SEG_LEN, L - MIN_SEG_LEN + 1)
-             if (pref[p][L] - pref[p][k2]) * 100 >= MIN_SEG_IDENTITY * (L - k2)]
+        valid_second_splits = [
+            [second_split_k for second_split_k in range(2 * MIN_SEG_LEN, length_of_candidate - MIN_SEG_LEN + 1)
+             if (prefix_sums[p][length_of_candidate] - prefix_sums[p][second_split_k]) * 100 >= MIN_SEG_IDENTITY * (length_of_candidate - second_split_k)]
             for p in range(num_parents)
         ]
 
-        for p1 in range(num_parents):
-            if not valid_k1[p1]:
+        for left_parent in range(num_parents):
+            if not valid_first_splits[left_parent]:
                 continue
-            pref1 = pref[p1]
+            prefix_left_matches = prefix_sums[left_parent]
 
-            for p2 in range(num_parents):
-                if p2 == p1:
+            for middle_parent in range(num_parents):
+                if middle_parent == left_parent:
                     continue
-                info12 = info[p1][p2]
-                # Keep only k1 values where left segment [0, k1) has >= 3 informative matches over p2
-                k1_list = [k1 for k1 in valid_k1[p1] if info12[k1] >= MIN_INFORMATIVE]
-                if not k1_list:
+                left_over_middle_info = informative_match_prefix[left_parent][middle_parent]
+                # Keep only first_split_k values where left segment [0, first_split_k) has >= 3 informative matches over the middle parent
+                first_split_list = [first_split_k for first_split_k in valid_first_splits[left_parent] if left_over_middle_info[first_split_k] >= MIN_INFORMATIVE]
+                if not first_split_list:
                     continue
 
-                min_k1 = k1_list[0]
-                pref2 = pref[p2]
-                info21 = info[p2][p1]
+                earliest_first_split = first_split_list[0]
+                prefix_middle_matches = prefix_sums[middle_parent]
+                middle_over_left_info = informative_match_prefix[middle_parent][left_parent]
 
-                for p3 in range(num_parents):
-                    # Enforce three strictly distinct parents (p1 != p2 != p3 != p1)
-                    if p3 == p1 or p3 == p2 or not valid_k2[p3]:
+                for right_parent in range(num_parents):
+                    # Enforce three strictly distinct parents (left_parent != middle_parent != right_parent != left_parent)
+                    if right_parent == left_parent or right_parent == middle_parent or not valid_second_splits[right_parent]:
                         continue
 
-                    info32 = info[p3][p2]
-                    total_info32 = info32[L]
-                    # Keep only k2 values where right segment [k2, L) has >= 3 informative matches over p2
-                    k2_list = [
-                        k2 for k2 in valid_k2[p3]
-                        if k2 >= min_k1 + MIN_SEG_LEN and (total_info32 - info32[k2]) >= MIN_INFORMATIVE
+                    right_over_middle_info = informative_match_prefix[right_parent][middle_parent]
+                    total_right_over_middle_info = right_over_middle_info[length_of_candidate]
+                    # Keep only second_split_k values where right segment [second_split_k, length_of_candidate) has >= 3 informative matches over the middle parent
+                    second_split_list = [
+                        second_split_k for second_split_k in valid_second_splits[right_parent]
+                        if second_split_k >= earliest_first_split + MIN_SEG_LEN and (total_right_over_middle_info - right_over_middle_info[second_split_k]) >= MIN_INFORMATIVE
                     ]
-                    if not k2_list:
+                    if not second_split_list:
                         continue
 
-                    max_k2 = k2_list[-1]
-                    info23 = info[p2][p3]
+                    latest_second_split = second_split_list[-1]
+                    middle_over_right_info = informative_match_prefix[middle_parent][right_parent]
 
-                    # Quick O(1) prune: can p2 possibly support both transitions anywhere in [min_k1, max_k2]?
-                    if (info21[max_k2] - info21[min_k1]) < MIN_INFORMATIVE:
+                    # Quick O(1) prune: can the middle parent possibly support both transitions anywhere in [earliest_first_split, latest_second_split)?
+                    if (middle_over_left_info[latest_second_split] - middle_over_left_info[earliest_first_split]) < MIN_INFORMATIVE:
                         continue
-                    if (info23[max_k2] - info23[min_k1]) < MIN_INFORMATIVE:
+                    if (middle_over_right_info[latest_second_split] - middle_over_right_info[earliest_first_split]) < MIN_INFORMATIVE:
                         continue
 
-                    pref3 = pref[p3]
-                    total3 = pref3[L]
-                    start_idx = 0
-                    num_k2 = len(k2_list)
+                    prefix_right_matches = prefix_sums[right_parent]
+                    right_total = prefix_right_matches[length_of_candidate]
+                    start_index = 0
+                    num_second_splits = len(second_split_list)
 
-                    for k1 in k1_list:
-                        min_needed_k2 = k1 + MIN_SEG_LEN
-                        while start_idx < num_k2 and k2_list[start_idx] < min_needed_k2:
-                            start_idx += 1
-                        if start_idx >= num_k2:
+                    for first_split_k in first_split_list:
+                        min_needed_second_split = first_split_k + MIN_SEG_LEN
+                        while start_index < num_second_splits and second_split_list[start_index] < min_needed_second_split:
+                            start_index += 1
+                        if start_index >= num_second_splits:
                             break
 
-                        i21_at_k1 = info21[k1]
-                        i23_at_k1 = info23[k1]
-                        # Since info prefix sums are non-decreasing, if even max_k2 fails, larger k1 will too
-                        if (info21[max_k2] - i21_at_k1) < MIN_INFORMATIVE:
+                        middle_over_left_before_split = middle_over_left_info[first_split_k]
+                        middle_over_right_before_split = middle_over_right_info[first_split_k]
+                        # Since info prefix sums are non-decreasing, if even latest_second_split fails, larger first_split_k will too
+                        if (middle_over_left_info[latest_second_split] - middle_over_left_before_split) < MIN_INFORMATIVE:
                             break
-                        if (info23[max_k2] - i23_at_k1) < MIN_INFORMATIVE:
+                        if (middle_over_right_info[latest_second_split] - middle_over_right_before_split) < MIN_INFORMATIVE:
                             break
 
-                        m1 = pref1[k1]
-                        p2_at_k1 = pref2[k1]
+                        left_match = prefix_left_matches[first_split_k]
+                        middle_matches_before_split = prefix_middle_matches[first_split_k]
 
-                        for idx in range(start_idx, num_k2):
-                            k2 = k2_list[idx]
-                            m2 = pref2[k2] - p2_at_k1
-                            if m2 * 100 < MIN_SEG_IDENTITY * (k2 - k1):
+                        for index in range(start_index, num_second_splits):
+                            second_split_k = second_split_list[index]
+                            middle_match = prefix_middle_matches[second_split_k] - middle_matches_before_split
+                            if middle_match * 100 < MIN_SEG_IDENTITY * (second_split_k - first_split_k):
                                 continue
-                            if (info21[k2] - i21_at_k1) < MIN_INFORMATIVE:
+                            if (middle_over_left_info[second_split_k] - middle_over_left_before_split) < MIN_INFORMATIVE:
                                 continue
-                            if (info23[k2] - i23_at_k1) < MIN_INFORMATIVE:
+                            if (middle_over_right_info[second_split_k] - middle_over_right_before_split) < MIN_INFORMATIVE:
                                 continue
 
-                            score3 = m1 + m2 + (total3 - pref3[k2])
-                            if best_s3 is None or score3 > best_s3:
-                                best_s3 = score3
+                            right_match = right_total - prefix_right_matches[second_split_k]
+                            split_3_score = left_match + middle_match + right_match
+                            if best_three_parent_score is None or split_3_score > best_three_parent_score:
+                                best_three_parent_score = split_3_score
 
     # Check three-parent classification rule:
     # Valid S3 exceeds S1 by >= 12 AND (when a valid S2 exists) exceeds S2 by >= 6
-    if best_s3 is not None and (best_s3 - s1) >= MIN_IMPROVEMENT_S3_S1:
-        if best_s2 is None or (best_s3 - best_s2) >= MIN_IMPROVEMENT_S3_S2:
+    if best_three_parent_score is not None and (best_three_parent_score - best_single_score) >= MIN_IMPROVEMENT_S3_S1:
+        if best_two_parent_score is None or (best_three_parent_score - best_two_parent_score) >= MIN_IMPROVEMENT_S3_S2:
             return True
 
     return False
 
 
 # NEW: Stage 3 driver — evaluates OTUs in descending abundance order, outputs in creation order
+# Needs to decide the order of checking a candidate and pick the valid eligible parents
 def detect_chimeras(substitution_matrix, clustered_data):
     # Track original OTU creation index so output files preserve .clustered.fna order
     indexed_otus = list(enumerate(clustered_data))
 
     # Evaluate in descending order of OTU abundance; ties preserve OTU creation order
+    # Creates the OTU evaluation order
     eval_order = sorted(indexed_otus, key=lambda item: (-item[1][3], item[0]))
 
+    # For the results
     retained_nonchimeric = []  # List of (creation_idx, record)
     chimeric_records = []      # List of (creation_idx, record)
 
     for creation_idx, record in eval_order:
+        # Gets the details for the single candidate being analyzed
         cand_len = record[1]
         cand_seq = record[2]
         cand_size = record[3]
@@ -660,6 +678,7 @@ def detect_chimeras(substitution_matrix, clustered_data):
             if parent_rec[3] >= 2 * cand_size
         ]
 
+        # Rule from the PDF to rule out non chimeric
         if not eligible_parents:
             retained_nonchimeric.append((creation_idx, record))
             continue
@@ -670,12 +689,14 @@ def detect_chimeras(substitution_matrix, clustered_data):
             for parent_rec in eligible_parents
         ]
 
+        # Sorting logic again
         if is_candidate_chimeric(cand_len, profiles):
             chimeric_records.append((creation_idx, record))
         else:
             retained_nonchimeric.append((creation_idx, record))
 
     # Restore relative order from <prefix>.clustered.fna
+    # Needs to be ordered by the index of their creation
     chimeric_records.sort(key=lambda item: item[0])
     retained_nonchimeric.sort(key=lambda item: item[0])
 
@@ -690,6 +711,7 @@ def detect_chimeras(substitution_matrix, clustered_data):
 # =============================================================================
 
 # REUSED (from Assignment #4): Calculate pairwise distance table and normalize scores
+# Using k as 10 from the assignment 4
 def calculate_distances(substitution_matrix, data, k=10.0):
     n = len(data)
     distances = {}
