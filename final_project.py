@@ -285,66 +285,81 @@ def meets_identity_threshold(aligned_1, aligned_2, threshold_percent=97):
     # Integer cross-multiplication avoids floating-point rounding inaccuracy
     return exact_matches * 100 >= threshold_percent * alignment_length
 
-
-# NEW: Greedy 97% OTU clustering in Stage 1 sorted order
+# Main part of stage 2
 # Returns list of (identifier, length, representative_sequence, size) in OTU creation order
-# 1. Take the first (longest) sequence as the representative of the first OTU.
-# 2. For each subsequent sequence, compare it against each existing OTU representative in the order those OTUs were created.
-# 3. Perform a Needleman–Wunsch global alignment and calculate percent identity as the number of exactly matching aligned nucleotide positions divided by the full aligned length, including columns containing gaps.
-# 4. If identity is at least 97%, assign the sequence to that representative's OTU and stop comparing it with other representatives.
-# 5. If no existing representative satisfies the threshold, create a new OTU using the current sequence as its representative.
-# 6. Count the number of original input records assigned to each OTU, including its representative.
+# cluster_otus() is taking the sorted sequences from stage 1 and grouping them into OTUs, with the constraint of needing to be 97% similar to the representative
 def cluster_otus(substitution_matrix, sorted_data, identity_threshold=97):
+    # empty check
     if not sorted_data:
         return []
 
+    # Step 1 ====================
+    # Take the first (longest) sequence as the representative of the first OTU.
     # First (longest) sequence becomes representative of the first OTU
     # Stored temporarily as mutable lists: [identifier, length, sequence, size]
     first_id, first_len, first_seq = sorted_data[0]
     otus = [[first_id, first_len, first_seq, 1]]
 
-    # Compare each subsequent sequence against existing OTU representatives in creation order
+    # Step 2 ==========================
+    # For each subsequent sequence, compare it against each existing OTU representative in the order those OTUs were created.
     for identifier, seq_len, seq in sorted_data[1:]:
+        # The assigned flag records whether a sequence belongs to an OTU
         assigned = False
 
         for otu in otus:
-            rep_seq = otu[2]
-            rep_len = otu[1]
+            # Get representative sequences and length from list, where it is stored as [identifier, length, sequence, size]
+            # Each sequence is compared against the existing representatives in the order they were created
+            representative_seq = otu[2] # The DNA string from the representative
+            representative_len = otu[1]
 
-            # Exact shortcut 1: identical sequences are guaranteed 100% identity
             # Commented to ensure correctness is met first
+            # Exact shortcut 1: identical sequences are guaranteed 100% identity
             # if seq == rep_seq:
             #     otu[3] += 1
             #     assigned = True
             #     break
 
-            # Exact shortcut 2: in any global alignment, matches <= min_len and aligned_len >= max_len
+            # Code for a shortcut to save computation, where in any global alignment we need matches <= min_len and aligned_len >= max_len
             # If min_len / max_len < 0.97, reaching 97% identity is mathematically impossible
-            min_len = seq_len if seq_len < rep_len else rep_len
-            max_len = rep_len if seq_len < rep_len else seq_len
+            min_len = seq_len if seq_len < representative_len else representative_len
+            max_len = representative_len if seq_len < representative_len else seq_len
             if min_len * 100 < identity_threshold * max_len:
                 continue
 
-            # Perform Needleman-Wunsch global alignment and check unrounded percent identity
-            aligned_rep, aligned_seq, _ = needleman_wunsch(
-                substitution_matrix, rep_seq, seq, score_only=False
-            )
+            # Step 3 =============================
+            # Perform a Needleman–Wunsch global alignment and calculate percent identity
+            aligned_rep, aligned_seq, _ = needleman_wunsch(substitution_matrix, representative_seq, seq, score_only=False)
+
+            # Step 4 ===============================
+            # If identity is at least 97%, assign the sequence to that representative's OTU and stop comparing it with other representatives.
+            # Checking if the identity threshold is met for the 2 aligned sequences from Needleman-Wunsch
             if meets_identity_threshold(aligned_rep, aligned_seq, identity_threshold):
+                # Increasing the size of the OTU since it belongs to it and setting assigned flag as True
                 otu[3] += 1
                 assigned = True
                 break
 
-        # If no existing representative satisfies the threshold, create a new OTU
+        # Step 5 ================================
+        # If no existing representative satisfies the threshold, create a new OTU using the current sequence as its representative.
         if not assigned:
             otus.append([identifier, seq_len, seq, 1])
 
+    # Step 6 ========================
+    # Count the number of original input records assigned to each OTU, including its representative.
     # Return immutable 4-tuples preserving OTU creation order
+    # Format should match fasta file
     return [tuple(otu) for otu in otus]
-
 
 # =============================================================================
 # STAGE 3: CHIMERA DETECTION AND FILTERING (MODIFIED ASSIGNMENT #3 + NEW LOGIC)
 # =============================================================================
+
+# Main instructions:
+# PCR amplification can produce chimeric sequences assembled from portions of two or more original DNA sequences.
+# The goal of this stage is to identify likely chimeric OTU representatives and remove them before phylogenetic analysis.
+
+# Use the OTU representatives and abundances from Stage 2: OTU Clustering, together with your Smith–Waterman implementation from Assignment #3.
+# You are required to determine only whether a representative is chimeric or nonchimeric.
 
 # MODIFIED (from Assignment #3): Refactored Smith-Waterman to take (matrix, candidate_seq, parent_seq)
 # Keeps exact Stop -> Diag -> Up -> Left tie-breaking and curr_max >= max_score rule from Assignment #3
