@@ -29,17 +29,6 @@ def parse_arguments():
         sys.exit(f"Error: Output directory does not exist: {out_dir}")
     return args
 
-# NEW: Extract clean sequence identifier (no '>', no description, no annotations)
-# Used for .dist.tsv and .tree.nwk
-def get_clean_id(header):
-    return header[1:].strip().split()[0]
-
-# NEW: Truncate a float to exactly 6 digits past the decimal point (no rounding)
-# Using Decimal(str(...)) avoids binary float artifacts
-def format_truncated_six(value):
-    return str(Decimal(str(value)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN))
-
-
 # =============================================================================
 # SHARED I/O FUNCTIONS (REUSED / MODIFIED FROM ASSIGNMENTS #1-#4)
 # =============================================================================
@@ -70,7 +59,6 @@ def read_fasta_file(filepath):
         if identifier:
             data.append((identifier, len(sequence), sequence))
     return data  # Returns list containing separated sequence details
-
 
 # Same as previous assignments, reading the substitution matrx and adding it to a dictionary
 def read_substitution_matrix_file(filepath):
@@ -142,10 +130,17 @@ def needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False):
     left_gap_scores = [substitution_matrix[('-', character)] for character in seq1]
 
     # Precompute row match arrays for each unique character in seq2 (exact speedup for inner loop)
-    row_scores_by_char = {
-        ch: [substitution_matrix[(ch, c)] for c in seq1]
-        for ch in set(seq2)
-    }
+    # Building a dictionary to store the y characters' score when compared with the top row in the substitution matrix
+    # Key is the left character for the parent and Value is the subst mtrx value for the match with the top char
+    row_scores_by_char_dict = {}
+    for left_char in seq2:
+        # When stepping through it kept overwriting the same entry so a check was added
+        if left_char in row_scores_by_char_dict.keys():
+            continue
+        row_scores_by_char = []
+        for top_char in seq1:
+            row_scores_by_char.append(substitution_matrix[(left_char, top_char)])
+        row_scores_by_char_dict[left_char] = row_scores_by_char
 
     # Pre-allocate two 1D score rows to swap each iteration (O(L) score memory instead of O(L^2))
     # Implements optimization where only 1D score rows for the score matrix to save space
@@ -161,7 +156,7 @@ def needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False):
         for x in range(1, rows + 1):
             seq2_char = seq2[x - 1]
             up_gap_score = substitution_matrix[(seq2_char, '-')]
-            match_row = row_scores_by_char[seq2_char]
+            match_row = row_scores_by_char_dict[seq2_char]
 
             curr_score_row[0] = prev_score_row[0] + up_gap_score
 
@@ -198,7 +193,7 @@ def needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False):
     for x in range(1, rows + 1):
         seq2_char = seq2[x - 1]
         up_gap_score = substitution_matrix[(seq2_char, '-')]
-        match_row = row_scores_by_char[seq2_char]
+        match_row = row_scores_by_char_dict[seq2_char]
         curr_trace_row = traceback_matrix[x]
 
         # Fill left column entry for this row
@@ -267,169 +262,6 @@ def needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False):
     # Return final things
     return sequence_1_aligned, sequence_2_aligned, score
 
-# NEW: Exact banded Needleman-Wunsch for Stage 2 identity checks (Ukkonen 1985 / Chao et al. 1992)
-# Guaranteed to return the exact same True/False decision as full Needleman-Wunsch for DNA sequences
-# Includes dynamic NEG_INF (Edge Case A) and negative-coefficient bound handling (Edge Case C)
-# !! More references to the code and equations can be found in the transcript with Gemini !!
-def banded_nw_meets_identity(substitution_matrix, seq1, seq2, identity_threshold=97):
-    rows, cols = len(seq2), len(seq1)
-    if rows == 0 or cols == 0:
-        return False
-
-    min_len = rows if rows < cols else cols
-    max_len = rows if rows >= cols else cols
-
-    # Derive exact score bounds directly from the loaded DNA substitution matrix
-    dna_bases = [b for b in ('A', 'C', 'G', 'T') if (b, b) in substitution_matrix]
-    max_match = max(substitution_matrix[(b, b)] for b in dna_bases)
-    min_match = min(substitution_matrix[(b, b)] for b in dna_bases)
-    min_mismatch = min(
-        substitution_matrix[(a, b)] for a in dna_bases for b in dna_bases if a != b
-    )
-    gap_scores = (
-        [substitution_matrix[(b, '-')] for b in dna_bases]
-        + [substitution_matrix[('-', b)] for b in dna_bases]
-    )
-    max_gap = max(gap_scores)
-    min_gap = min(gap_scores)
-    worst_nonmatch = min(min_mismatch, min_gap)
-
-    # Exact integer coefficients:
-    # S_lower = bound_len * min_ident_coeff / 100
-    # Score loss per gap = (max_match - 2 * max_gap) / 2
-    min_ident_coeff = (
-        identity_threshold * min_match + (100 - identity_threshold) * worst_nonmatch
-    )
-    gap_cost_2x = max_match - 2 * max_gap
-
-    # Fall back to full NW only if the scoring matrix violates the basic preconditions for banding
-    if max_match <= 0 or min_match < worst_nonmatch or gap_cost_2x <= 0:
-        aligned_1, aligned_2, _ = needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False)
-        return meets_identity_threshold(aligned_1, aligned_2, identity_threshold)
-
-    # Edge Case C: handle harsh gap penalties where min_ident_coeff < 0 without falling back to full NW
-    # When min_ident_coeff >= 0, A >= max_len minimizes A * coeff.
-    # When min_ident_coeff < 0, A <= floor(100 * min_len / identity_threshold) minimizes A * coeff.
-    bound_len = max_len if min_ident_coeff >= 0 else (100 * min_len) // identity_threshold
-
-    # Compute exact integer cap on total gaps (g_cap) for any alignment reaching S_lower
-    len_diff = abs(rows - cols)
-    numerator = 100 * (rows + cols) * max_match - 2 * bound_len * min_ident_coeff
-    if numerator < 0:
-        return False
-
-    max_gaps = numerator // (100 * gap_cost_2x)
-    if max_gaps < len_diff:
-        return False
-
-    extra_diag = (max_gaps - len_diff) // 2
-
-    # If the band covers the full width anyway, use standard NW directly
-    if len_diff + 2 * extra_diag + 1 >= cols:
-        aligned_1, aligned_2, _ = needleman_wunsch(substitution_matrix, seq1, seq2, score_only=False)
-        return meets_identity_threshold(aligned_1, aligned_2, identity_threshold)
-
-    # Diagonal bounds for d = x - y covering [min(0, rows-cols) - E, max(0, rows-cols) + E]
-    diag_diff = rows - cols
-    d_min = (diag_diff if diag_diff < 0 else 0) - extra_diag
-    d_max = (diag_diff if diag_diff > 0 else 0) + extra_diag
-
-    # Pre-fetch gap and match scores
-    left_gap_scores = [substitution_matrix[('-', character)] for character in seq1]
-    row_scores_by_char = {
-        ch: [substitution_matrix[(ch, c)] for c in seq1]
-        for ch in set(seq2)
-    }
-
-    # Edge Case A: dynamic sentinel guaranteed strictly below any reachable score for arbitrary L and matrices
-    max_abs_score = max(abs(v) for v in substitution_matrix.values())
-    NEG_INF = -(max_abs_score * (rows + cols + 2) * 2 + 1)
-
-    # Two 1D score rows + per-row compact banded traceback slices
-    prev_score_row = [NEG_INF] * (cols + 1)
-    curr_score_row = [NEG_INF] * (cols + 1)
-    row_starts = [0] * (rows + 1)
-    traceback_rows = [None] * (rows + 1)
-
-    # Initialize row 0 within the band: y in [0, min(cols, -d_min)]
-    y_end_0 = cols if -d_min > cols else -d_min
-    trace_0 = bytearray(y_end_0 + 1)
-    prev_score_row[0] = 0
-    for y in range(1, y_end_0 + 1):
-        prev_score_row[y] = prev_score_row[y - 1] + left_gap_scores[y - 1]
-        trace_0[y] = 3  # Left
-    traceback_rows[0] = trace_0
-
-    # Fill banded DP rows
-    for x in range(1, rows + 1):
-        y_start = x - d_max
-        if y_start < 0:
-            y_start = 0
-        y_end = x - d_min
-        if y_end > cols:
-            y_end = cols
-
-        row_starts[x] = y_start
-        curr_trace_row = bytearray(y_end - y_start + 1)
-        traceback_rows[x] = curr_trace_row
-
-        seq2_char = seq2[x - 1]
-        up_gap_score = substitution_matrix[(seq2_char, '-')]
-        match_row = row_scores_by_char[seq2_char]
-
-        if y_start == 0:
-            curr_score_row[0] = prev_score_row[0] + up_gap_score
-            curr_trace_row[0] = 2  # Up
-            loop_start = 1
-        else:
-            # Guard cell just left of the band so Left move at y == y_start cannot win
-            curr_score_row[y_start - 1] = NEG_INF
-            loop_start = y_start
-
-        for y in range(loop_start, y_end + 1):
-            diagonal_score = prev_score_row[y - 1] + match_row[y - 1]
-            up_score = prev_score_row[y] + up_gap_score
-            left_score = curr_score_row[y - 1] + left_gap_scores[y - 1]
-
-            # Exact Diag -> Up -> Left tie-breaking
-            if diagonal_score >= up_score and diagonal_score >= left_score:
-                curr_score_row[y] = diagonal_score
-                curr_trace_row[y - y_start] = 1  # Diagonal
-            elif up_score >= left_score:
-                curr_score_row[y] = up_score
-                curr_trace_row[y - y_start] = 2  # Up
-            else:
-                curr_score_row[y] = left_score
-                curr_trace_row[y - y_start] = 3  # Left
-
-        prev_score_row, curr_score_row = curr_score_row, prev_score_row
-
-    # If the optimal score falls strictly below S_lower, >= 97% identity is impossible (skip traceback)
-    final_score = prev_score_row[cols]
-    if final_score * 100 < bound_len * min_ident_coeff:
-        return False
-
-    # Traceback inside the band, counting exact matches and alignment length directly
-    exact_matches = 0
-    alignment_length = 0
-    x, y = rows, cols
-
-    while x > 0 or y > 0:
-        direction = traceback_rows[x][y - row_starts[x]]
-        alignment_length += 1
-
-        if direction == 1:
-            if seq1[y - 1] == seq2[x - 1]:
-                exact_matches += 1
-            x -= 1
-            y -= 1
-        elif direction == 2:
-            x -= 1
-        elif direction == 3:
-            y -= 1
-
-    return exact_matches * 100 >= identity_threshold * alignment_length
-
 # =============================================================================
 # STAGE 2: OTU CLUSTERING (NEW, USING NEEDLEMAN-WUNSCH FROM ASSIGNMENTS #2 & #4)
 # =============================================================================
@@ -439,26 +271,33 @@ def banded_nw_meets_identity(substitution_matrix, seq1, seq2, identity_threshold
 # Returns boolean
 def meets_identity_threshold(aligned_1, aligned_2, threshold_percent=97):
     alignment_length = len(aligned_1)
+    number_of_matches = 0
     if alignment_length == 0:
         return False
-    exact_matches = sum(1 for a, b in zip(aligned_1, aligned_2) if a == b and a != '-')
-    # Integer cross-multiplication avoids floating-point rounding inaccuracy
-    return exact_matches * 100 >= threshold_percent * alignment_length
 
-# Main part of stage 2
+    # Calculating the number of exact matches, skipping gaps
+    for char_aligned_1, char_aligned_2 in zip(aligned_1, aligned_2):
+        if char_aligned_1 == char_aligned_2 and (char_aligned_1 != '-'):
+            number_of_matches += 1
+
+    # Formula for percent identity adjusted for integer division
+    matches_scaled = number_of_matches * 100
+    required_scaled = threshold_percent * alignment_length
+    crosses_threshold = matches_scaled >= required_scaled
+
+    return crosses_threshold
+
 # Returns list of (identifier, length, representative_sequence, size) in OTU creation order
 # cluster_otus() is taking the sorted sequences from stage 1 and grouping them into OTUs, with the constraint of needing to be 97% similar to the representative
 def cluster_otus(substitution_matrix, sorted_data, identity_threshold=97):
-    # empty check
+
     if not sorted_data:
         return []
 
     # Step 1 ====================
     # Take the first (longest) sequence as the representative of the first OTU.
-    # First (longest) sequence becomes representative of the first OTU
-    # Stored temporarily as mutable lists: [identifier, length, sequence, size]
-    first_id, first_len, first_seq = sorted_data[0]
-    otus = [[first_id, first_len, first_seq, 1]]
+    first_id, first_len, first_seq = sorted_data[0] # sorted_data has (header, length, sequence)
+    otus = [[first_id, first_len, first_seq, 1]] # For holding the representatives in [identifier, length, sequence, size] format
 
     # Step 2 ==========================
     # For each subsequent sequence, compare it against each existing OTU representative in the order those OTUs were created.
@@ -469,14 +308,9 @@ def cluster_otus(substitution_matrix, sorted_data, identity_threshold=97):
         for otu in otus:
             # Get representative sequences and length from list, where it is stored as [identifier, length, sequence, size]
             # Each sequence is compared against the existing representatives in the order they were created
+            # Pulling the data for the representative
             representative_seq = otu[2]  # The DNA string from the representative
             representative_len = otu[1]
-
-            # Exact shortcut 1: identical sequences are guaranteed 100% identity
-            if seq == representative_seq:
-                otu[3] += 1
-                assigned = True
-                break
 
             # Code for a shortcut to save computation, where in any global alignment we need matches <= min_len and aligned_len >= max_len
             # If min_len / max_len < 0.97, reaching 97% identity is mathematically impossible
@@ -485,44 +319,35 @@ def cluster_otus(substitution_matrix, sorted_data, identity_threshold=97):
             if min_len * 100 < identity_threshold * max_len:
                 continue
 
-            # # Step 3 =============================
-            # # Perform a Needleman–Wunsch global alignment and calculate percent identity
-            # aligned_rep, aligned_seq, _ = needleman_wunsch(substitution_matrix, representative_seq, seq, score_only=False)
-            #
-            # # Step 4 ===============================
-            # # If identity is at least 97%, assign the sequence to that representative's OTU and stop comparing it with other representatives.
-            # # Checking if the identity threshold is met for the 2 aligned sequences from Needleman-Wunsch
-            # if meets_identity_threshold(aligned_rep, aligned_seq, identity_threshold):
-            #     # Increasing the size of the OTU since it belongs to it and setting assigned flag as True
-            #     otu[3] += 1
-            #     assigned = True
-            #     break
+            # Step 3 =============================
+            # Perform a Needleman–Wunsch global alignment and calculate percent identity
+            aligned_representative, aligned_sequence, _ = needleman_wunsch(substitution_matrix, representative_seq, seq, score_only=False)
 
-            # Combining steps 3 and 4 by using the optimization suggested by the AI agent
-            # Using banded NW instead:
-            # Perform exact banded Needleman-Wunsch global alignment and check unrounded percent identity
-            if banded_nw_meets_identity(substitution_matrix, representative_seq, seq, identity_threshold):
+            # Step 4 ===============================
+            # If identity is at least 97%, assign the sequence to that representative's OTU and move on to the next sequence
+            # Uses the 2 aligned sequences from Needleman-Wunsch
+            if meets_identity_threshold(aligned_representative, aligned_sequence, identity_threshold):
+                # Increasing the size of the OTU since the sequence belongs to it and setting assigned flag as True
                 otu[3] += 1
                 assigned = True
                 break
 
         # Step 5 ================================
         # If no existing representative satisfies the threshold, create a new OTU using the current sequence as its representative.
+        # otu loop will restart and again compare the new list of otus with the other sequences
         if not assigned:
             otus.append([identifier, seq_len, seq, 1])
 
     # Step 6 ========================
-    # Count the number of original input records assigned to each OTU, including its representative.
-    # Return immutable 4-tuples preserving OTU creation order
-    # Format should match fasta file
+    # Return immutable list of tuples to preserve OTU creation order, this is to match the rest of the program and is needed since out in outs are mutable lists
+    # Format should match fasta file, where a list of tuples is returned and
     return [tuple(otu) for otu in otus]
 
 # =============================================================================
 # STAGE 3: CHIMERA DETECTION AND FILTERING (MODIFIED ASSIGNMENT #3 + NEW LOGIC)
 # =============================================================================
 
-# MODIFIED (from Assignment #3): Two-row DP scoring + bytearray traceback -> candidate match profile
-# Keeps exact Stop -> Diag -> Up -> Left tie-breaking and curr_max >= max_score rule from Assignment #3
+# modified from Assignment 3, implementing Two-row DP scoring + bytearray traceback to return candidate match profile
 # Returns a candidate-indexed binary match_profile (1 if exact nucleotide match in local alignment, else 0)
 # Implements optimization where only 1D score rows for the score matrix to save space
 def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq):
@@ -532,25 +357,34 @@ def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq)
 
     # Pre-fetch gap scores and row match scores for exact inner-loop speedup
     left_gap_scores = [substitution_matrix[('-', character)] for character in seq1]
-    row_scores_by_char = {
-        ch: [substitution_matrix[(ch, c)] for c in seq1]
-        for ch in set(seq2)
-    }
+    # Building a dictionary to store the y characters' score when compared with the top row in the substitution matrix
+    # Key is the left character for the parent and Value is the subst mtrx value for the match with the top char
+    row_scores_by_char_dict = {}
+    for left_char in seq2:
+        # When stepping through it kept overwriting the same entry so a check was added
+        if left_char in row_scores_by_char_dict.keys():
+            continue
+        row_scores_by_char = []
+        for top_char in seq1:
+            row_scores_by_char.append(substitution_matrix[(left_char, top_char)])
+        row_scores_by_char_dict[left_char] = row_scores_by_char
 
     # Two 1D score rows (left column index 0 stays 0) + compact bytearray traceback =======================
     # Traceback codes: 0 = 'X' (Stop), 1 = Diagonal, 2 = Up, 3 = Left
-    # Implements optimization to reduce storage needed, using a 1D array instead of the full score matrix
+    # Using same trick as NW, where we store two score rows instead of the full matrix
     prev_score_row = [0] * (cols + 1)
     curr_score_row = [0] * (cols + 1)
+    # Implements optimization to reduce storage needed, using a 1D array instead of the full traceback matrix
     traceback_matrix = [bytearray(cols + 1) for _ in range(rows + 1)]
     max_score = 0
     max_score_idx = (0, 0)
 
     # Filling in matrices =================================================================================
     for x in range(1, rows + 1):
+        # Getting the gap score and entire score row for the character in row x, uses it to fill up y
         seq2_char = seq2[x - 1]
         up_gap_score = substitution_matrix[(seq2_char, '-')]
-        match_row = row_scores_by_char[seq2_char]
+        match_row = row_scores_by_char_dict[seq2_char]
         curr_trace_row = traceback_matrix[x]
 
         for y in range(1, cols + 1):
@@ -559,7 +393,7 @@ def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq)
             up_score = prev_score_row[y] + up_gap_score
             left_score = curr_score_row[y - 1] + left_gap_scores[y - 1]
 
-            # Tie breaking rules ==================================
+            # Tie breaking rules unchanged ==================================
             # Stop -> Diag -> Up -> Left
             if 0 >= diagonal_score and 0 >= up_score and 0 >= left_score:
                 curr_max = 0
@@ -586,7 +420,7 @@ def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq)
 
     # Doing traceback directly into a candidate-indexed positional match profile ==========
     # Positions outside the local alignment, mismatches, and candidate insertions stay 0
-
+    # Checks where the 2 sequences match, same way that SW traverses the traceback mtrx
     match_profile = [0] * cols
     x, y = max_score_idx
 
@@ -619,33 +453,39 @@ def smith_waterman_match_profile(substitution_matrix, candidate_seq, parent_seq)
 def is_candidate_chimeric(candidate_len, profiles):
     # Initializing the different requirements for a chimeric candidate
     MIN_SEG_LEN = 50
-    MIN_SEG_IDENTITY = 95       # 95% exact match identity within each segment
-    MIN_IMPROVEMENT_S2_S1 = 6   # S2 - S1 >= 6
-    MIN_IMPROVEMENT_S3_S2 = 6   # S3 - S2 >= 6 (when a valid S2 exists)
-    MIN_IMPROVEMENT_S3_S1 = 12  # S3 - S1 >= 12
-    MIN_INFORMATIVE = 3         # >= 3 informative matches on each side of a parent switch
+    MIN_SEG_ID = 95       # Minimum segment identity, 95% exact match identity within each segment
+    MIN_IMPR_S21 = 6   # Minimum improvement between S2 and S1, S2 - S1 >= 6
+    MIN_IMPR_S32 = 6   # Minimum improvement between S3 and S2, S3 - S2 >= 6 (when a valid S2 exists)
+    MIN_IMPR_S31 = 12  # Minimum improvement between S3 and S1, S3 - S1 >= 12
+    MIN_INFO = 3         # >= 3 informative matches on each side of a parent switch
 
     # Profiles are all the 0s and 1s representing the matches between a parent and candidates
     num_parents = len(profiles)
-    length_of_candidate = candidate_len
 
     # Precompute cumulative match prefix sums: prefix_sums[p][i] = matches of parent p in [0, i)
     prefix_sums = []
     for parent in range(num_parents):
-        counts = [0] * (length_of_candidate + 1)
+        counts = [0] * (candidate_len + 1)
         running = 0
         parent_profile = profiles[parent]
-        for i in range(length_of_candidate):
+        for i in range(candidate_len):
             running += parent_profile[i]
             counts[i + 1] = running
         prefix_sums.append(counts)
 
+    # Helper functions to try and improve code readability: ==========================
+    # Function to compute if the difference between two values is less than MIN_INFO threshold as used throughout the code
+    # Built by checking how comparisons to MIN_INFO were made, where a
+    def not_informative_enough(prefix_used, seq_start, seq_end):
+        return (prefix_used[seq_end] - prefix_used[seq_start]) < MIN_INFO
+
     # 1. Single-Parent Score (S1): maximum total matching positions across any single eligible parent
-    best_single_score = max(prefix_sums[p][length_of_candidate] for p in range(num_parents))
+    # Get the single best score between the
+    max_s1 = max(prefix_sums[p][candidate_len] for p in range(num_parents))
 
     # Classifying the candidate as nonchimeric if there are fewer than 2 parents or it is shorter than
     # 100 nucleotides (two segments of at least 50), since no multi-parent explanation is possible
-    if num_parents < 2 or length_of_candidate < 2 * MIN_SEG_LEN:
+    if num_parents < 2 or candidate_len < 2 * MIN_SEG_LEN:
         return False
 
     # Precompute pairwise informative-match prefix sums:
@@ -654,53 +494,50 @@ def is_candidate_chimeric(candidate_len, profiles):
     for parent in range(num_parents):
         parent_profile = profiles[parent]
         for other in range(num_parents):
+
             if parent == other:
                 continue
+
             other_profile = profiles[other]
-            row = [0] * (length_of_candidate + 1)
+            row = [0] * (candidate_len + 1)
             running = 0
-            for i in range(length_of_candidate):
+            for i in range(candidate_len):
                 if parent_profile[i] == 1 and other_profile[i] == 0:
                     running += 1
                 row[i + 1] = running
             informative_match_prefix[parent][other] = row
 
     # 2. Two-Parent Score (S2): best valid 2-segment split with distinct parents (left_parent != right_parent)
-    # Needs to find a breakpoint split_k where the segments are [0, split_k) for the left parent
-    # and [split_k, length_of_candidate) for the right parent, each at least 50 nucleotides long.
-    # Also needs to check if split_k is valid against the other constraints
-    # best_two_parent_score refers to S2
-    s2_chimera_target = best_single_score + MIN_IMPROVEMENT_S2_S1
-    best_two_parent_score = None
+    # Needs to find a breakpoint split_k where the segments are [0, split_k) for the left parent and [split_k, length_of_candidate) for the right parent, each at least 50 nucleotides long.
+    # Also needs to check if split_k is valid against the other constraints. Best_two_parent_score refers to S2
+    s2_chimera_target = max_s1 + MIN_IMPR_S21
+    max_s2 = None
 
     for left_parent in range(num_parents):
-        prefix_left_matches = prefix_sums[left_parent]
+        prefix_s1 = prefix_sums[left_parent]
         for right_parent in range(num_parents):
             if left_parent == right_parent:
                 continue
-            prefix_right_matches = prefix_sums[right_parent]  # The count of the right parent's matches in positions [0, i)
-            right_total = prefix_right_matches[length_of_candidate]  # Total matches of the right parent over the whole candidate
-            left_over_right_info = informative_match_prefix[left_parent][right_parent]  # The count of positions where the left parent matches and the right parent doesn't
-            right_over_left_info = informative_match_prefix[right_parent][left_parent]  # The count of positions where the right parent matches and the left parent doesn't
-            total_right_over_left_info = right_over_left_info[length_of_candidate]  # The right_over_left_info positions over the entire candidate
+            prefix_s2 = prefix_sums[right_parent]  # The count of the right parent's matches in positions [0, i)
+            s2_total = prefix_s2[candidate_len]  # Total matches of the right parent over the whole candidate
+            s1_over_s2_info = informative_match_prefix[left_parent][right_parent]  # The count of positions where the left parent matches and the right parent doesn't
+            s2_over_s1_info = informative_match_prefix[right_parent][left_parent]  # The count of positions where the right parent matches and the left parent doesn't
 
             # Quick O(1) prune: check if enough informative matches exist across the whole candidate
-            if left_over_right_info[length_of_candidate - MIN_SEG_LEN] < MIN_INFORMATIVE:
-                continue
-            if (total_right_over_left_info - right_over_left_info[MIN_SEG_LEN]) < MIN_INFORMATIVE:
+            if (not_informative_enough(s1_over_s2_info, 0, candidate_len - MIN_SEG_LEN)
+                    or not_informative_enough(s2_over_s1_info, MIN_SEG_LEN, candidate_len)):
                 continue
 
             # Checking split_k from 50 to (length_of_candidate - 50) so both segments are at least 50 nucleotides
-            for split_k in range(MIN_SEG_LEN, length_of_candidate - MIN_SEG_LEN + 1):
-                left_match = prefix_left_matches[split_k]
-                if left_match * 100 < MIN_SEG_IDENTITY * split_k:
+            for split_k in range(MIN_SEG_LEN, candidate_len - MIN_SEG_LEN + 1):
+                left_match = prefix_s1[split_k]
+                if left_match * 100 < MIN_SEG_ID * split_k:
                     continue
-                right_match = right_total - prefix_right_matches[split_k]
-                if right_match * 100 < MIN_SEG_IDENTITY * (length_of_candidate - split_k):
-                    continue
-                if left_over_right_info[split_k] < MIN_INFORMATIVE:
-                    continue
-                if (total_right_over_left_info - right_over_left_info[split_k]) < MIN_INFORMATIVE:
+                right_match = s2_total - prefix_s2[split_k]
+                if right_match * 100 < MIN_SEG_ID * (candidate_len - split_k):
+                     continue
+                if (not_informative_enough(s1_over_s2_info, 0, split_k)
+                        or not_informative_enough(s2_over_s1_info, split_k, candidate_len)):
                     continue
 
                 split_2_score = left_match + right_match
@@ -709,41 +546,41 @@ def is_candidate_chimeric(candidate_len, profiles):
                 if split_2_score >= s2_chimera_target:
                     return True
 
-                if best_two_parent_score is None or split_2_score > best_two_parent_score:
-                    best_two_parent_score = split_2_score
+                if max_s2 is None or split_2_score > max_s2:
+                    max_s2 = split_2_score
 
     # 3. Three-Parent Score (S3): best valid 3-segment split with 3 strictly distinct parents
     # Always evaluated even when no qualifying S2 is found
     # Needs to take into account three distinct parents now
     # Segments are [0, first_split_k) for the left parent, [first_split_k, second_split_k) for the middle
-    # parent and [second_split_k, length_of_candidate) for the right parent
-    if num_parents < 3 or length_of_candidate < 3 * MIN_SEG_LEN:
+    # parent and [second_split_k, length_of_candidate) for the right parent.
+    if num_parents < 3 or candidate_len < 3 * MIN_SEG_LEN:
         return False
 
     # Exact minimum score required for a valid 3-parent explanation to classify as chimeric:
     # S3 - S1 >= 12 AND (when a valid S2 exists) S3 - S2 >= 6
-    s3_chimera_target = best_single_score + MIN_IMPROVEMENT_S3_S1
-    if best_two_parent_score is not None:
-        s3_over_s2_target = best_two_parent_score + MIN_IMPROVEMENT_S3_S2
+    s3_chimera_target = max_s1 + MIN_IMPR_S31
+    if max_s2 is not None:
+        s3_over_s2_target = max_s2 + MIN_IMPR_S32
         if s3_over_s2_target > s3_chimera_target:
             s3_chimera_target = s3_over_s2_target
 
     # Pre-filter valid first splits (left segment) and second splits (right segment) meeting >= 95% identity
     valid_first_splits = [
-        [first_split_k for first_split_k in range(MIN_SEG_LEN, length_of_candidate - 2 * MIN_SEG_LEN + 1)
-         if prefix_sums[p][first_split_k] * 100 >= MIN_SEG_IDENTITY * first_split_k]
+        [first_split_k for first_split_k in range(MIN_SEG_LEN, candidate_len - 2 * MIN_SEG_LEN + 1)
+         if prefix_sums[p][first_split_k] * 100 >= MIN_SEG_ID * first_split_k]
         for p in range(num_parents)
     ]
     valid_second_splits = [
-        [second_split_k for second_split_k in range(2 * MIN_SEG_LEN, length_of_candidate - MIN_SEG_LEN + 1)
-         if (prefix_sums[p][length_of_candidate] - prefix_sums[p][second_split_k]) * 100 >= MIN_SEG_IDENTITY * (length_of_candidate - second_split_k)]
+        [second_split_k for second_split_k in range(2 * MIN_SEG_LEN, candidate_len - MIN_SEG_LEN + 1)
+         if (prefix_sums[p][candidate_len] - prefix_sums[p][second_split_k]) * 100 >= MIN_SEG_ID * (candidate_len - second_split_k)]
         for p in range(num_parents)
     ]
 
     for left_parent in range(num_parents):
         if not valid_first_splits[left_parent]:
             continue
-        prefix_left_matches = prefix_sums[left_parent]
+        prefix_s1 = prefix_sums[left_parent]
 
         for middle_parent in range(num_parents):
             if middle_parent == left_parent:
@@ -752,7 +589,7 @@ def is_candidate_chimeric(candidate_len, profiles):
             # Keep only first_split_k values where left segment [0, first_split_k) has >= 3 informative matches over the middle parent
             first_split_list = [
                 first_split_k for first_split_k in valid_first_splits[left_parent]
-                if left_over_middle_info[first_split_k] >= MIN_INFORMATIVE
+                if not not_informative_enough(left_over_middle_info,0, first_split_k)
             ]
             if not first_split_list:
                 continue
@@ -762,9 +599,9 @@ def is_candidate_chimeric(candidate_len, profiles):
             middle_over_left_info = informative_match_prefix[middle_parent][left_parent]
 
             # Algebraic decomposition: split_3_score(k1, k2) = left_gain(k1) + right_gain(k2)
-            # where left_gain(k1) = prefix_left_matches[k1] - prefix_middle_matches[k1]
+            # where left_gain(k1) = prefix_s1[k1] - prefix_middle_matches[k1]
             left_gains = [
-                prefix_left_matches[first_split_k] - prefix_middle_matches[first_split_k]
+                prefix_s1[first_split_k] - prefix_middle_matches[first_split_k]
                 for first_split_k in first_split_list
             ]
             max_left_gain = max(left_gains)
@@ -775,12 +612,12 @@ def is_candidate_chimeric(candidate_len, profiles):
                     continue
 
                 right_over_middle_info = informative_match_prefix[right_parent][middle_parent]
-                total_right_over_middle_info = right_over_middle_info[length_of_candidate]
+                total_right_over_middle_info = right_over_middle_info[candidate_len]
                 # Keep only second_split_k values where right segment [second_split_k, length_of_candidate) has >= 3 informative matches over the middle parent
                 second_split_list = [
                     second_split_k for second_split_k in valid_second_splits[right_parent]
                     if second_split_k >= earliest_first_split + MIN_SEG_LEN
-                    and (total_right_over_middle_info - right_over_middle_info[second_split_k]) >= MIN_INFORMATIVE
+                       and (total_right_over_middle_info - right_over_middle_info[second_split_k]) >= MIN_INFO
                 ]
                 if not second_split_list:
                     continue
@@ -789,19 +626,18 @@ def is_candidate_chimeric(candidate_len, profiles):
                 middle_over_right_info = informative_match_prefix[middle_parent][right_parent]
 
                 # Quick O(1) prune: can the middle parent possibly support both transitions anywhere in [earliest_first_split, latest_second_split)?
-                if (middle_over_left_info[latest_second_split] - middle_over_left_info[earliest_first_split]) < MIN_INFORMATIVE:
-                    continue
-                if (middle_over_right_info[latest_second_split] - middle_over_right_info[earliest_first_split]) < MIN_INFORMATIVE:
+                if (not_informative_enough(middle_over_left_info, earliest_first_split, latest_second_split)
+                        or not_informative_enough(middle_over_right_info, earliest_first_split, latest_second_split)):
                     continue
 
-                prefix_right_matches = prefix_sums[right_parent]
-                right_total = prefix_right_matches[length_of_candidate]
+                prefix_s2 = prefix_sums[right_parent]
+                s2_total = prefix_s2[candidate_len]
                 num_second_splits = len(second_split_list)
 
                 # Compute right_gain(k2) = prefix_middle_matches[k2] - prefix_right_matches[k2] + right_total
                 # and suffix maximums for exact O(1) branch-and-bound pruning
                 right_gains = [
-                    prefix_middle_matches[second_split_k] - prefix_right_matches[second_split_k] + right_total
+                    prefix_middle_matches[second_split_k] - prefix_s2[second_split_k] + s2_total
                     for second_split_k in second_split_list
                 ]
                 suffix_max_right_gain = [0] * num_second_splits
@@ -831,12 +667,8 @@ def is_candidate_chimeric(candidate_len, profiles):
                     if left_gain + suffix_max_right_gain[start_index] < s3_chimera_target:
                         continue
 
-                    middle_over_left_before_split = middle_over_left_info[first_split_k]
-                    middle_over_right_before_split = middle_over_right_info[first_split_k]
-                    # Since info prefix sums are non-decreasing, if even latest_second_split fails, larger first_split_k will too
-                    if (middle_over_left_info[latest_second_split] - middle_over_left_before_split) < MIN_INFORMATIVE:
-                        break
-                    if (middle_over_right_info[latest_second_split] - middle_over_right_before_split) < MIN_INFORMATIVE:
+                    if (not_informative_enough(middle_over_left_info, first_split_k, latest_second_split)
+                            or not_informative_enough(middle_over_right_info, first_split_k, latest_second_split)):
                         break
 
                     middle_matches_before_split = prefix_middle_matches[first_split_k]
@@ -848,11 +680,10 @@ def is_candidate_chimeric(candidate_len, profiles):
 
                         second_split_k = second_split_list[index]
                         middle_match = prefix_middle_matches[second_split_k] - middle_matches_before_split
-                        if middle_match * 100 < MIN_SEG_IDENTITY * (second_split_k - first_split_k):
+                        if middle_match * 100 < MIN_SEG_ID * (second_split_k - first_split_k):
                             continue
-                        if (middle_over_left_info[second_split_k] - middle_over_left_before_split) < MIN_INFORMATIVE:
-                            continue
-                        if (middle_over_right_info[second_split_k] - middle_over_right_before_split) < MIN_INFORMATIVE:
+                        if (not_informative_enough(middle_over_left_info, first_split_k, second_split_k)
+                                or not_informative_enough(middle_over_right_info, first_split_k, second_split_k)):
                             continue
 
                         # Exact early exit: found a valid 3-parent explanation meeting all thresholds
@@ -966,13 +797,25 @@ def calculate_distances(substitution_matrix, data, k=10.0):
 
 # NEW: Write <prefix>.dist.tsv using clean sequence IDs and distances truncated to 6 decimals
 def write_distance_matrix(filepath, data, distances):
-    seq_ids = [get_clean_id(rec[0]) for rec in data]
+
+    # Extract clean sequence identifier
+    seq_ids = []
+    for rec in data:
+        seq_id = rec[0][1:].strip().split()[0]
+        seq_ids.append(seq_id)
+
     n = len(seq_ids)
 
     with open(filepath, 'w') as outfile:
         outfile.write("ID\t" + "\t".join(seq_ids) + "\n")
         for i in range(n):
-            row_vals = [format_truncated_six(distances[(i, j)]) for j in range(n)]
+            # Truncate a float to exactly 6 digits past the decimal point (no rounding), moved to inside of function for readability
+            row_vals = []
+            for j in range(n):
+                data = distances[(i, j)]
+                row_val = (str(Decimal(str(data)).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)))
+                row_vals.append(row_val)
+
             outfile.write(seq_ids[i] + "\t" + "\t".join(row_vals) + "\n")
 
 
@@ -1005,7 +848,8 @@ def write_newick_tree(filepath, root):
 # Copies `distances` so the original pairwise matrix stays intact; keeps exact Assignment #4 tie-breaking
 def build_guide_tree(distances, data):
     num_seqs = len(data)
-    seq_ids = [get_clean_id(rec[0]) for rec in data]
+    # Gets the clean sequence ids from the data
+    seq_ids = [rec[0][1:].strip().split()[0] for rec in data]
 
     if num_seqs == 0:
         return [], None
@@ -1065,31 +909,33 @@ def build_guide_tree(distances, data):
         pair1, pair2 = find_closest_pair(remaining_sequences)
         others = [r for r in remaining_sequences if r != pair1 and r != pair2]
 
-        # Leaf-weighted outgroup averages over all remaining original taxa
-        total_other_leaves = sum(len(clusters[r]) for r in others)
+        # Leaf-weighted Fitch-Margoliash 3-group equations using remaining taxa as composite outgroup C
         d_ab = dist[(pair1, pair2)]
-        d_ac = sum(dist[(pair1, r)] * len(clusters[r]) for r in others) / total_other_leaves
-        d_bc = sum(dist[(pair2, r)] * len(clusters[r]) for r in others) / total_other_leaves
+        total_other_leaves = sum(len(clusters[r]) for r in others)
+        d_ac = sum(len(clusters[r]) * dist[(pair1, r)] for r in others) / total_other_leaves
+        d_bc = sum(len(clusters[r]) * dist[(pair2, r)] for r in others) / total_other_leaves
 
         a = (d_ab + d_ac - d_bc) / 2.0
         b = (d_ab + d_bc - d_ac) / 2.0
 
-        # Subtract existing leaf-weighted subtree heights to get direct edge lengths
+        # Subtract existing leaf-weighted subtree heights to get the direct edge lengths
         branch_1 = a - heights[pair1]
         branch_2 = b - heights[pair2]
 
+        # Appends the current best pair to align to the final merge order to be used in Feng-Doolittle
         merge_order.append((pair1, pair2))
 
+        # Assign a new id to the merged cluster
         new_id = next_cluster_id
         next_cluster_id += 1
         n1, n2 = len(clusters[pair1]), len(clusters[pair2])
         clusters[new_id] = sorted(clusters[pair1] + clusters[pair2])
         nodes[new_id] = TreeNode(children=[(nodes[pair1], branch_1), (nodes[pair2], branch_2)])
 
-        # Exact leaf-weighted average distance from the new internal node to all leaves in the cluster
+        # Leaf-weighted average distance from the new internal node to all leaves in the merged cluster
         heights[new_id] = (n1 * a + n2 * b) / (n1 + n2)
 
-        # Leaf-weighted cluster distance update (exact average over all original leaf pairs)
+        # Leaf-weighted distance update (exact arithmetic mean over all original leaf pairs)
         for r in others:
             new_d = (n1 * dist[(pair1, r)] + n2 * dist[(pair2, r)]) / (n1 + n2)
             dist[(new_id, r)] = new_d
@@ -1134,7 +980,6 @@ def build_guide_tree(distances, data):
     )
 
     return merge_order, root
-
 
 # =============================================================================
 # STAGE 5: FENG-DOOLITTLE MULTIPLE SEQUENCE ALIGNMENT (REUSED FROM ASSIGNMENT #4)
@@ -1258,7 +1103,7 @@ def main():
     write_fasta_file(prefix + ".sorted.fna", sorted_data, include_size=False)
 
     # Stage 2: 97% OTU Clustering -> <prefix>.clustered.fna
-    clustered_data = cluster_otus(substitution_matrix, sorted_data, identity_threshold=97)
+    clustered_data = cluster_otus(substitution_matrix, sorted_data)
     write_fasta_file(prefix + ".clustered.fna", clustered_data, include_size=True)
 
     # Stage 3: Chimera Detection and Filtering -> <prefix>.chimeric.fna & <prefix>.nonchimeric.fna
